@@ -172,12 +172,14 @@ chmod 750 /usr/local/sbin/YOUR_APP-secrets-guard /usr/local/sbin/YOUR_APP-secret
 # expect: "... swap check passed: ...". A refusal names what to fix.
 
 # 2. Install the systemd unit from Section 4.2, the drift check's three
-#    units from Section 4.6, and the (empty) directory for its hooks.
+#    units from Section 4.6, and the (empty) directories for the hooks of
+#    the drift check (Section 4.6) and of the commit (Section 4.4).
 nano /etc/systemd/system/YOUR_APP-secrets.service
 nano /etc/systemd/system/YOUR_APP-secrets-drift.service
 nano /etc/systemd/system/YOUR_APP-secrets-drift.path
 nano /etc/systemd/system/YOUR_APP-secrets-drift.timer
 install -d -m 0755 /etc/ram-only-secrets/drift.d
+install -d -m 0755 /etc/ram-only-secrets/commit.d
 
 # 3. Create the encrypted-credentials directory if it doesn't exist yet.
 install -d -m 0755 /etc/credstore.encrypted
@@ -328,6 +330,12 @@ old backed-up blob is now stale the moment you commit, which is why the
 script prints a new one every single time rather than leaving that as a
 separate step you have to remember.
 
+After the commit, the script runs the hooks in
+`/etc/ram-only-secrets/commit.d/` (Section 4.4): your own steps, such as
+restarting a service that reads its values only when it starts. With no
+hook there, it only prints a reminder to restart whatever needs the new
+value.
+
 ### 5.4 Updating a host set up before the swap guard
 
 A host installed before the swap guard existed keeps working unchanged,
@@ -415,10 +423,17 @@ chmod 750 "/usr/local/sbin/$APP-secrets-guard" "/usr/local/sbin/$APP-secrets-ope
 # no edit in progress, drop it; -secrets-open mounts a new one.
 [ -e "/run/$APP-secrets-edit/env.edit" ] || { umount "/run/$APP-secrets-edit" 2>/dev/null; rmdir "/run/$APP-secrets-edit" 2>/dev/null; }
 install -d -m 0755 /etc/ram-only-secrets/drift.d
+install -d -m 0755 /etc/ram-only-secrets/commit.d
 systemctl daemon-reload
 systemctl enable --now "$APP-secrets-drift.path" "$APP-secrets-drift.timer"
 journalctl -u "$APP-secrets-drift" -n 5 --no-pager
 ```
+
+The commit script written here also has the hook step of Section 4.4. The
+directory `/etc/ram-only-secrets/commit.d` made above can stay empty: with
+no hook there, the commit behaves as before and prints its reminder. This
+retrofit restarts nothing, not `YOUR_APP-secrets.service` and not your
+application.
 
 The `.env` tmpfs keeps its old 2 MiB cap until the next reboot (the unit
 reuses a mount that is already there). It holds one copy of the bundle,

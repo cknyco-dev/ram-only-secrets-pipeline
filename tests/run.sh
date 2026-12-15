@@ -607,6 +607,8 @@ for p in /usr/local/sbin/YOUR_APP-secrets-guard $(sed -n 's#^cat > "\(/[^"]*\)" 
 done
 expect "Section 5.2 creates the drift hook directory" \
   grep -qxF 'install -d -m 0755 /etc/ram-only-secrets/drift.d' "$T/setup52"
+expect "Section 5.2 creates the commit hook directory" \
+  grep -qxF 'install -d -m 0755 /etc/ram-only-secrets/commit.d' "$T/setup52"
 grep '^systemctl enable --now ' "$INSTALLER" | sed -e 's/"//g' -e 's/[$]{APP}/YOUR_APP/g' > "$T/enables"
 while IFS= read -r l; do
   expect "Section 5.2 runs: $l" grep -qxF "$l" "$T/setup52"
@@ -622,6 +624,8 @@ expect "Section 5.5 makes the regenerated guard executable" \
   grep -qF 'chmod 750 "/usr/local/sbin/$APP-secrets-guard" ' "$T/setup55"
 expect "Section 5.5 runs the guard check after regenerating it" \
   line_before "$T/setup55" '^chmod 750 .*-secrets-guard' '^"/usr/local/sbin/[$]APP-secrets-guard" check$'
+expect "Section 5.5 creates both hook directories" \
+  sh -c "grep -qxF 'install -d -m 0755 /etc/ram-only-secrets/drift.d' '$T/setup55' && grep -qxF 'install -d -m 0755 /etc/ram-only-secrets/commit.d' '$T/setup55'"
 expect "Section 5.5 drops a leftover edit tmpfs only when no edit is in progress" \
   grep -qF '[ -e "/run/$APP-secrets-edit/env.edit" ] || { umount ' "$T/setup55"
 
@@ -1021,6 +1025,74 @@ t "names: empty user" 1 "*not accepted*" ncheck myapp ''
 t "names: user longer than 32 characters" 1 "*at most 32*" ncheck myapp abcdefghijklmnopqrstuvwxyz0123456
 t "names: non-numeric UID" 1 "*UID '10a0' is not a number*" ncheck myapp myuser 10a0
 t "names: accented letter" 1 "*not accepted*" ncheck "caf$(printf '\303\251')" myuser
+
+echo "# commit hooks (-secrets-commit)"
+
+expect "rendered -secrets-commit has its own hook directory" \
+  grep -qx 'HOOK_DIR=/etc/ram-only-secrets/commit.d' "$T/commit"
+expect "rendered -secrets-commit runs hooks only with a time limit" \
+  [ "$(grep '"[$]h" "[$]@"' "$T/commit")" = '    timeout -k 10 60 "$h" "$@" </dev/null || { say "hook $h failed (exit $?)"; HOOKS_FAILED=$((HOOKS_FAILED + 1)); }' ]
+expect "rendered -secrets-commit runs the hooks after the unit restart" \
+  line_before "$T/commit" '^systemctl restart ' '^run_hooks committed "myapp"$'
+expect "rendered -secrets-commit runs the hooks after the plaintext is gone" \
+  line_before "$T/commit" '^shred -u "[$]EDIT_FILE"$' '^run_hooks committed "myapp"$'
+expect "rendered -secrets-commit hands a hook the event and the app name, nothing else" \
+  [ "$(grep -c '^run_hooks ' "$T/commit")" = 1 ]
+expect "installer creates the commit hook directory" \
+  grep -qxF 'install -d -m 0755 /etc/ram-only-secrets/drift.d /etc/ram-only-secrets/commit.d' "$INSTALLER"
+expect "installer checks for timeout, which the commit hooks run under" \
+  grep -qE '^for tool in .* timeout .*; do$' "$INSTALLER"
+
+# The hook runner of the rendered script, run against fixture files. It
+# needs GNU stat, find -perm and timeout, like the drift check above.
+if [ "$(uname -s)" = Linux ]; then
+  D=$T/commit-fx
+  mkdir -p "$D/bin" "$D/hooks"
+  printf '#!/bin/sh\nexit 0\n' > "$D/bin/logger"
+  chmod 755 "$D/bin/logger" "$D/hooks"
+  # say() and run_hooks(), cut out of the rendered script, with the
+  # time limit cut down from 60+10 to 1+1 seconds.
+  awk '/^say\(\) / {f=1} f {print} f && /^run_hooks\(\) \{$/ {r=1} r && /^}$/ {exit}' "$T/commit" |
+    sed 's/timeout -k 10 60/timeout -k 1 1/' > "$D/runner.sh"
+  hook_run() {
+    : > "$D/calls"
+    PATH=$D/bin:$PATH HOOK_DIR=$D/hooks HOOK_OWNER=$(id -u) sh -c \
+      ". '$D/runner.sh'; run_hooks committed myapp; echo ran=\$HOOKS_RAN failed=\$HOOKS_FAILED"
+  }
+  hook_calls() { sed 's/ *$//' "$D/calls" 2>/dev/null; }
+  printf '#!/bin/sh\necho "$*" >> "%s/calls"\n[ -t 0 ] && echo STDIN-IS-A-TERMINAL >> "%s/calls"\ncat >> "%s/calls"\nexit 0\n' "$D" "$D" "$D" > "$D/hooks/50-record"
+  chmod 755 "$D/hooks/50-record"
+  t "commit hooks: one hook runs" 0 "*ran=1 failed=0*" hook_run
+  expect "commit hooks: the hook gets the event and the app name only" [ "$(hook_calls)" = "committed myapp" ]
+  printf '#!/bin/sh\nexit 3\n' > "$D/hooks/10-fails"
+  chmod 755 "$D/hooks/10-fails"
+  t "commit hooks: a failing hook is logged and counted, the next one still runs" 0 "*hook *10-fails failed (exit 3)*ran=2 failed=1*" hook_run
+  expect "commit hooks: the hook after the failing one ran" [ "$(hook_calls)" = "committed myapp" ]
+  rm -f "$D/hooks/10-fails"
+  printf '#!/bin/sh\ntrap "" TERM\nsleep 600\n' > "$D/hooks/10-stuck"
+  chmod 755 "$D/hooks/10-stuck"
+  t "commit hooks: a hook that ignores SIGTERM is killed and logged" 0 "*hook *10-stuck failed*ran=2 failed=1*" hook_run
+  expect "commit hooks: the hook after the stuck one still ran" [ "$(hook_calls)" = "committed myapp" ]
+  rm -f "$D/hooks/10-stuck"
+  chmod 777 "$D/hooks/50-record"
+  t "commit hooks: a hook others can write to is skipped and counted" 0 "*skipping hook*ran=0 failed=1*" hook_run
+  expect "commit hooks: the skipped hook did not run" [ -z "$(hook_calls)" ]
+  chmod 755 "$D/hooks/50-record"
+  printf '#!/bin/sh\nexit 0\n' > "$D/hooks/60-notexec"
+  chmod 644 "$D/hooks/60-notexec"
+  t "commit hooks: a file that is not executable is ignored" 0 "*ran=1 failed=0*" hook_run
+  rm -f "$D/hooks/60-notexec"
+  chmod 777 "$D/hooks"
+  t "commit hooks: a directory others can write to runs nothing" 0 "*not running hooks*ran=0 failed=1*" hook_run
+  expect "commit hooks: nothing ran in that directory" [ -z "$(hook_calls)" ]
+  chmod 755 "$D/hooks"
+  t "commit hooks: a directory owned by someone else runs nothing" 0 "*not running hooks*ran=0 failed=1*" \
+    sh -c "PATH=$D/bin:\$PATH HOOK_DIR=$D/hooks HOOK_OWNER=99999 sh -c \". '$D/runner.sh'; run_hooks committed myapp; echo ran=\\\$HOOKS_RAN failed=\\\$HOOKS_FAILED\""
+  rm -rf "$D/hooks"
+  t "commit hooks: no hook directory, nothing happens" 0 "ran=0 failed=0" hook_run
+else
+  skipped "commit hooks against fixtures" "needs Linux stat, find -perm and timeout"
+fi
 
 echo "# syntax and lint"
 
