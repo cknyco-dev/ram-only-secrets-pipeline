@@ -1166,6 +1166,7 @@ t "start script: a missing file stops the start" 66 "*cannot read $T/missing.env
 t "start script: no SECRETS_ENV_FILE stops the start" 64 "*SECRETS_ENV_FILE is not set*" env -u SECRETS_ENV_FILE sh "$WS" true
 t "start script: no command stops the start" 64 "*no command to start*" swrun sh "$SF"
 t "start script: --files without a directory" 64 "*--files needs a directory*" env SECRETS_ENV_FILE="$SF" sh "$WS" --files
+t "start script: --files with an empty directory name does not fall back to exporting" 64 "*--files needs a directory*" env SECRETS_ENV_FILE="$SF" sh "$WS" --files "" true
 mkdir -p "$T/notmpfs"
 t "start script: --files refuses a directory that is not a tmpfs" 73 "*not a tmpfs or ramfs*" env SECRETS_ENV_FILE="$SF" sh "$WS" --files "$T/notmpfs" true
 expect "start script: --files wrote nothing into that directory" [ -z "$(ls -A "$T/notmpfs")" ]
@@ -1181,6 +1182,9 @@ if [ "$(uname -s)" = Linux ] && awk '$5 == "/dev/shm" && / - tmpfs /' /proc/self
   expect "start script: --files content is the bare value, no newline" [ "$(od -An -c /dev/shm/PW | tr -d ' ')" = 'pw-value' ]
   expect "start script: --files mode is 0400" [ "$(stat -c %a /dev/shm/PW)" = 400 ]
   # The files of one start are read-only (0400), so each start below begins with none.
+  rm -f /dev/shm/PW /dev/shm/TOK
+  t "start script: --files takes a directory with a slash at the end" 0 "*" env SECRETS_ENV_FILE="$T/f.env" sh "$WS" --files /dev/shm/ true
+  expect "start script: --files with a slash at the end writes the file" [ -f /dev/shm/PW ]
   rm -f /dev/shm/PW /dev/shm/TOK
   expect "start script: --files exports nothing" \
     [ "$(env SECRETS_ENV_FILE="$T/f.env" sh "$WS" --files /dev/shm sh -c 'printenv PW TOK; echo rc=$?' | tr '\n' ' ')" = 'rc=1 ' ]

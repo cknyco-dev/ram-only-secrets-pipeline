@@ -330,8 +330,10 @@ bad() { ros_rc=$1; shift; printf '%s\n' "$SELF: $*" >&2; exit "$ros_rc"; }
 
 ros_files=
 if [ "${1:-}" = --files ]; then
-  [ $# -ge 2 ] || bad 64 "--files needs a directory"
-  ros_files=$2
+  if [ $# -lt 2 ] || [ -z "$2" ]; then bad 64 "--files needs a directory"; fi
+  # /proc/self/mountinfo names a mount point without a slash at the end.
+  ros_files=${2%/}
+  [ -n "$ros_files" ] || ros_files=/
   shift 2
 fi
 
