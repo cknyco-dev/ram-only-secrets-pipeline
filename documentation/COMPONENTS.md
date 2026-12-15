@@ -701,6 +701,8 @@ this instance:
 exec systemctl restart YOUR_APP.service
 ```
 
+For a container, see Section 9.9 and `docker/restart-container.hook`.
+
 A script is a child process: it cannot reach into your interactive
 shell's in-memory history and erase it for you, no matter what it prints.
 The best `YOUR_APP-secrets-commit` can do is wait for your confirmation,

@@ -1094,11 +1094,117 @@ else
   skipped "commit hooks against fixtures" "needs Linux stat, find -perm and timeout"
 fi
 
+echo "# container start script (docker/with-secrets.sh)"
+
+WS=$REPO/docker/with-secrets.sh
+expect "docker/with-secrets.sh exists" [ -f "$WS" ]
+expect "start script has no eval, no sourcing and no command substitution but one printf" \
+  [ "$(grep -v '^[[:space:]]*#' "$WS" | grep -cE '(^|[^[:alnum:]_])(eval|source)[[:space:]]|^[[:space:]]*\.[[:space:]]|`|[$][(][^(]')" = 1 ]
+expect "the one command substitution is the CR character" \
+  grep -qxF "ros_cr=\$(printf '\\r')" "$WS"
+# CONTAINERS.md Section 9.5 prints the script unchanged.
+CONTAINERS=$REPO/documentation/CONTAINERS.md
+awk '$0 == "<!-- with-secrets: begin -->" {f=1; next} $0 == "<!-- with-secrets: end -->" {f=0} f' "$CONTAINERS" |
+  sed '1{/^```/d;}' | sed '${/^```/d;}' > "$T/ws.doc"
+expect "CONTAINERS.md Section 9.5 prints docker/with-secrets.sh unchanged" cmp -s "$WS" "$T/ws.doc"
+expect "start script never prints the value variable" \
+  not_grep -E 'echo[^#]*ros_value|printf[^#]*ros_value[^>]*$' "$WS"
+sw_list="sh"
+for sw in dash bash ksh; do command -v "$sw" > /dev/null 2>&1 && sw_list="$sw_list $sw"; done
+command -v busybox > /dev/null 2>&1 && sw_list="$sw_list busybox"
+# swrun SHELL FILE CMD...: the shell "busybox" runs the script as "busybox sh".
+# shellcheck disable=SC2086
+swrun() {
+  sw_s=$1 sw_f=$2
+  shift 2
+  if [ "$sw_s" = busybox ]; then sw_s="busybox sh"; fi
+  SECRETS_ENV_FILE=$sw_f $sw_s "$WS" "$@"
+}
+SF=$T/secrets.env
+printf 'PLAIN=abc\nexport EXPORTED=ex\n   INDENTED=in\nSPACES=two words here\nHASH=a#b # c\nEQ=a=b==c\nEMPTY=\nDQ="in double"\nSQ='"'"'in single'"'"'\nQEMPTY=""\nHALF="oops\nMIXED="a'"'"'\nTRAIL=x  \nDOLLAR=$HOME and `id` and $(id)\nBACKSLASH=a\\nb\\\\c\n# a comment\n\nCRLF=windows\r\nLAST=nonewline' > "$SF"
+for sw in $sw_list; do
+  g() { swrun "$sw" "$SF" printenv "$1"; }
+  expect "start script ($sw): plain value" [ "$(g PLAIN)" = abc ]
+  expect "start script ($sw): export prefix and leading spaces are dropped" [ "$(g EXPORTED)-$(g INDENTED)" = ex-in ]
+  expect "start script ($sw): spaces stay in the value" [ "$(g SPACES)" = 'two words here' ]
+  expect "start script ($sw): # and a later comment stay in an unquoted value" [ "$(g HASH)" = 'a#b # c' ]
+  expect "start script ($sw): only the first = splits" [ "$(g EQ)" = 'a=b==c' ]
+  expect "start script ($sw): empty value is set and empty" [ "$(swrun "$sw" "$SF" sh -c 'echo "${EMPTY-unset}|"')" = '|' ]
+  expect "start script ($sw): double quotes around the value are removed" [ "$(g DQ)" = 'in double' ]
+  expect "start script ($sw): single quotes around the value are removed" [ "$(g SQ)" = 'in single' ]
+  expect "start script ($sw): an empty quoted value is empty" [ "$(swrun "$sw" "$SF" sh -c 'echo "${QEMPTY-unset}|"')" = '|' ]
+  expect "start script ($sw): a lone opening quote stays" [ "$(g HALF)" = '"oops' ]
+  expect "start script ($sw): mixed quotes stay" [ "$(g MIXED)" = "\"a'" ]
+  expect "start script ($sw): trailing spaces stay" [ "$(g TRAIL)" = 'x  ' ]
+  expect "start script ($sw): \$, backticks and \$( ) are not expanded" [ "$(g DOLLAR)" = '$HOME and `id` and $(id)' ]
+  expect "start script ($sw): backslashes stay as written" [ "$(g BACKSLASH)" = 'a\nb\\c' ]
+  expect "start script ($sw): a CR at the end of a line is dropped" [ "$(g CRLF)" = windows ]
+  expect "start script ($sw): the last line needs no newline" [ "$(g LAST)" = nonewline ]
+  expect "start script ($sw): comment lines set nothing" [ "$(swrun "$sw" "$SF" env | grep -c '^#')" = 0 ]
+done
+t "start script: the file wins over an inherited variable" 0 "file" env PLAIN=inherited SECRETS_ENV_FILE="$T/one.env" sh -c "printf 'PLAIN=file\n' > '$T/one.env'; sh '$WS' printenv PLAIN"
+t "start script: arguments with spaces reach the command unchanged" 0 "a b|c" \
+  swrun sh "$SF" sh -c 'echo "$1|$2"' x 'a b' c
+t "start script: the command's exit status is the script's" 7 '' swrun sh "$SF" sh -c 'exit 7'
+t "start script: no value reaches the output of a normal start" 0 "!*two words*" swrun sh "$SF" true
+printf 'GOOD=1\nthis is not an assignment secret-value-xyz\nOTHER=2\n' > "$T/bad1.env"
+t "start script: a line without = stops the start and names the number" 65 "*line 2 of $T/bad1.env*" swrun sh "$T/bad1.env" true
+t "start script: a refused line is not shown" 65 "!*secret-value-xyz*" swrun sh "$T/bad1.env" true
+printf 'OK=1\n1BAD=secret-value-xyz\n' > "$T/bad2.env"
+t "start script: a name that starts with a digit is refused" 65 "*line 2*name is not valid*" swrun sh "$T/bad2.env" true
+printf 'A-B=secret-value-xyz\n' > "$T/bad3.env"
+t "start script: a name with a dash is refused" 65 "*name is not valid*" swrun sh "$T/bad3.env" true
+t "start script: the value of a refused line is not shown" 65 "!*secret-value-xyz*" swrun sh "$T/bad3.env" true
+printf 'ros_file=secret-value-xyz\n' > "$T/bad4.env"
+t "start script: a name that starts with ros_ is refused" 65 "*reserved*" swrun sh "$T/bad4.env" true
+printf 'KEY =secret-value-xyz\n' > "$T/bad5.env"
+t "start script: a space before the = is refused" 65 "*name is not valid*" swrun sh "$T/bad5.env" true
+printf 'OK=1\n$(touch %s/pwned)=1\n`touch %s/pwned`=1\nX=$(touch %s/pwned)\n' "$T" "$T" "$T" > "$T/inj.env"
+swrun sh "$T/inj.env" true > /dev/null 2>&1
+expect "start script: command substitution in a name or value runs nothing" [ ! -e "$T/pwned" ]
+t "start script: a missing file stops the start" 66 "*cannot read $T/missing.env*" swrun sh "$T/missing.env" true
+t "start script: no SECRETS_ENV_FILE stops the start" 64 "*SECRETS_ENV_FILE is not set*" env -u SECRETS_ENV_FILE sh "$WS" true
+t "start script: no command stops the start" 64 "*no command to start*" swrun sh "$SF"
+t "start script: --files without a directory" 64 "*--files needs a directory*" env SECRETS_ENV_FILE="$SF" sh "$WS" --files
+mkdir -p "$T/notmpfs"
+t "start script: --files refuses a directory that is not a tmpfs" 73 "*not a tmpfs or ramfs*" env SECRETS_ENV_FILE="$SF" sh "$WS" --files "$T/notmpfs" true
+expect "start script: --files wrote nothing into that directory" [ -z "$(ls -A "$T/notmpfs")" ]
+if [ "$(uname -s)" = Linux ] && awk '$5 == "/dev/shm" && / - tmpfs /' /proc/self/mountinfo | grep -q .; then
+  FD=/dev/shm/ros-test-files.$$
+  mkdir -p "$FD"
+  # --files needs the directory to be a mount point of its own, so test the
+  # refusal for a sub-directory, then the write on the mount point itself.
+  t "start script: --files refuses a sub-directory that is no mount point" 73 "*not a tmpfs or ramfs*" env SECRETS_ENV_FILE="$SF" sh "$WS" --files "$FD" true
+  rmdir "$FD"
+  printf 'PW=pw-value\nTOK=tok value\n' > "$T/f.env"
+  t "start script: --files writes one file per name" 0 "*" env SECRETS_ENV_FILE="$T/f.env" sh "$WS" --files /dev/shm true
+  expect "start script: --files content is the bare value, no newline" [ "$(od -An -c /dev/shm/PW | tr -d ' ')" = 'pw-value' ]
+  expect "start script: --files mode is 0400" [ "$(stat -c %a /dev/shm/PW)" = 400 ]
+  # The files of one start are read-only (0400), so each start below begins with none.
+  rm -f /dev/shm/PW /dev/shm/TOK
+  expect "start script: --files exports nothing" \
+    [ "$(env SECRETS_ENV_FILE="$T/f.env" sh "$WS" --files /dev/shm sh -c 'printenv PW TOK; echo rc=$?' | tr '\n' ' ')" = 'rc=1 ' ]
+  rm -f /dev/shm/PW /dev/shm/TOK
+  env SECRETS_ENV_FILE="$T/f.env" sh "$WS" --files /dev/shm true
+  if is_root; then
+    skipped "start script: --files stops on a file left by an earlier start" "root can write a 0400 file"
+  else
+    t "start script: --files stops on a file left by an earlier start (read-only), exit 73" 73 "*cannot write /dev/shm/PW*" \
+      env SECRETS_ENV_FILE="$T/f.env" sh "$WS" --files /dev/shm true
+  fi
+  rm -f /dev/shm/PW /dev/shm/TOK
+  expect "start script: --files leaves the umask of the started program alone" \
+    [ "$(umask)" = "$(env SECRETS_ENV_FILE="$T/f.env" sh "$WS" --files /dev/shm sh -c umask)" ]
+  rm -f /dev/shm/PW /dev/shm/TOK
+else
+  skipped "start script --files on a tmpfs" "needs Linux with a tmpfs at /dev/shm"
+fi
+
 echo "# syntax and lint"
 
 for s in sh dash bash ksh; do
   if command -v "$s" >/dev/null 2>&1; then
-    for f in "$INSTALLER" "$HERE/run.sh" "$T/guard" "$T/open" "$T/commit"; do
+    for f in "$INSTALLER" "$HERE/run.sh" "$HERE/docker.sh" "$HERE/podman.sh" "$WS" "$T/guard" "$T/open" "$T/commit"; do
       expect "$s -n ${f##*/}" "$s" -n "$f"
     done
   else
@@ -1106,7 +1212,7 @@ for s in sh dash bash ksh; do
   fi
 done
 if command -v shellcheck >/dev/null 2>&1; then
-  for f in "$INSTALLER" "$HERE/run.sh" "$T/guard" "$T/open" "$T/commit"; do
+  for f in "$INSTALLER" "$HERE/run.sh" "$HERE/docker.sh" "$HERE/podman.sh" "$WS" "$T/guard" "$T/open" "$T/commit"; do
     if shellcheck -s sh "$f" > "$T/sc" 2>&1; then
       ok "shellcheck ${f##*/}"
     else

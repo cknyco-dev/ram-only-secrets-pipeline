@@ -29,6 +29,7 @@ Generic and app-agnostic — drop it in front of any app that reads a
 - [Requirements](#requirements)
 - [Installation](#installation)
 - [Usage](#usage)
+- [Containers (Docker, Podman)](#containers-docker-podman)
 - [Backup & disaster recovery](#backup--disaster-recovery)
 - [Documentation](#documentation)
 - [Repository layout](#repository-layout)
@@ -66,6 +67,12 @@ Generic and app-agnostic — drop it in front of any app that reads a
   gap is what the manual clear-history steps above are still for. Don't
   "fix" this into a cron job or a continuous watcher without re-reading
   why it's boot-scoped.
+- **Containers need extra care, and this says so** — Docker stores a value
+  you hand it with `env_file:`, `environment:` or `-e` in clear text on
+  its own disk, and reads `env_file:` only when it creates the container.
+  [Section 9](documentation/CONTAINERS.md) measures each way of handing a
+  value to a container, and ships a small start script that keeps the
+  values in RAM and makes a plain restart enough.
 - **One-command install**, or do every step by hand — both are documented.
 - **Backup is load-bearing, not optional, and this says so plainly** — a
   real comparison of password-manager options, exactly what to store and
@@ -88,7 +95,8 @@ plaintext secrets (root, one-time)
 YOUR_APP_DIR/.env  ->  /run/YOUR_APP-secrets/.env
     |
     v
-application reads .env normally (docker compose --env-file, dotenv, etc.)
+application reads .env normally (dotenv, or a program that reads the file itself;
+containers need the extra care of Section 9, not docker compose --env-file)
 ```
 
 > **Placeholder convention**: `YOUR_APP`, `YOUR_APP_USER`, etc. are
@@ -207,6 +215,24 @@ blob — copy that into your password manager immediately. See
 [`documentation/INSTALLATION-AND-OPERATION.md`](documentation/INSTALLATION-AND-OPERATION.md#53-day-to-day-operation)
 for the full explanation of why it's structured this way.
 
+## Containers (Docker, Podman)
+
+**Do not hand the values to a container with `env_file:`, `environment:`,
+`-e` or `--env-file`.** Docker keeps those values in clear text in the
+container's configuration on its own disk (`config.v2.json`), and it reads
+an `env_file:` only when it creates the container, so a restart keeps the
+old values. Either one breaks what this pipeline promises, and
+`docker inspect` shows it. What to do instead, a check you can run in a
+minute, and the exact limits:
+[`documentation/CONTAINERS.md`](documentation/CONTAINERS.md) (Section 9).
+
+In short: mount the RAM folder `/run/YOUR_APP-secrets` into the container
+read-only, and start the program through
+[`docker/with-secrets.sh`](docker/with-secrets.sh), which reads the file
+at every start. After a commit, a small hook in
+`/etc/ram-only-secrets/commit.d/` can restart the container for you
+(Section 9.9).
+
 ## Backup & disaster recovery
 
 > **Two different things end up in your password manager here — know which
@@ -250,6 +276,7 @@ explicit responsibility — nothing here does it for you automatically.
 | [`documentation/ABOUT.md`](documentation/ABOUT.md) | What this is, why it's shaped this way, and the full architecture |
 | [`documentation/COMPONENTS.md`](documentation/COMPONENTS.md) | The encrypted bundle, the decrypt-at-boot unit, the env-file symlink, the two helper scripts, and the swap guard (full source) |
 | [`documentation/INSTALLATION-AND-OPERATION.md`](documentation/INSTALLATION-AND-OPERATION.md) | Prerequisites, one-time setup (manual and via the installer), and day-to-day secret rotation |
+| [`documentation/CONTAINERS.md`](documentation/CONTAINERS.md) | Docker and Podman: where each way of handing over a value ends up, a check to run yourself, the start script, the commit hook, limits, migration |
 | [`documentation/VERIFYING-SAVED-BACKUP.md`](documentation/VERIFYING-SAVED-BACKUP.md) | Proving a saved backup is actually correct |
 | [`documentation/BACKUP.md`](documentation/BACKUP.md) | Password manager choice, what to store and when, host-key backup tradeoffs |
 | [`documentation/DISASTER-RECOVERY.md`](documentation/DISASTER-RECOVERY.md) | Rebuilding on a different server |
@@ -267,8 +294,13 @@ Read them in the order listed on a first pass — each assumes the last.
 ├── .gitignore
 ├── .gitattributes
 ├── ram-only-secrets-install.sh
+├── docker/
+│   ├── with-secrets.sh
+│   ├── compose.example.yml
+│   └── restart-container.hook
 ├── tests/
-│   └── run.sh
+│   ├── run.sh
+│   └── docker.sh
 ├── .github/
 │   └── ISSUE_TEMPLATE/
 │       ├── bug_report.yml
@@ -278,6 +310,7 @@ Read them in the order listed on a first pass — each assumes the last.
     ├── ABOUT.md
     ├── COMPONENTS.md
     ├── INSTALLATION-AND-OPERATION.md
+    ├── CONTAINERS.md
     ├── VERIFYING-SAVED-BACKUP.md
     ├── BACKUP.md
     └── DISASTER-RECOVERY.md
@@ -304,6 +337,9 @@ Read them in the order listed on a first pass — each assumes the last.
 - The swap rules have tests: `sh tests/run.sh` runs them against fixture
   `/proc` and `/sys` trees, unprivileged, on any POSIX shell. They don't
   exercise a real mount or a real boot; check those on the host.
+  `sh tests/docker.sh` runs the container checks of Section 9 against a
+  real Docker engine, with made-up values only; it skips itself when no
+  engine is reachable.
 - Review the installer and every generated unit/script before running
   them as root, the same as you would with any script you didn't write
   yourself.

@@ -334,7 +334,8 @@ After the commit, the script runs the hooks in
 `/etc/ram-only-secrets/commit.d/` (Section 4.4): your own steps, such as
 restarting a service that reads its values only when it starts. With no
 hook there, it only prints a reminder to restart whatever needs the new
-value.
+value. For containers, read Section 9 first: Docker stores some of the
+values you give it on the disk.
 
 ### 5.4 Updating a host set up before the swap guard
 

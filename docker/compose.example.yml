@@ -1,0 +1,27 @@
+# Example for documentation/CONTAINERS.md (Section 9): a service that gets
+# its values from the RAM-only .env file, with no env_file: and no
+# environment: value, so Docker never stores a value.
+#
+# Replace YOUR_APP, IMAGE, IMAGE_ENTRYPOINT and IMAGE_CMD. Find the last two with:
+#   docker image inspect --format '{{json .Config.Entrypoint}} {{json .Config.Cmd}}' IMAGE
+services:
+  YOUR_SERVICE:
+    image: IMAGE
+    # The start script runs first, reads the file, then starts the image's
+    # own entrypoint. "entrypoint" replaces the image's ENTRYPOINT, and Compose
+    # then ignores the image's CMD, so both are written out here.
+    entrypoint:
+      - /bin/sh
+      - /ros/with-secrets.sh
+      - IMAGE_ENTRYPOINT
+    command: ["IMAGE_CMD"]
+    environment:
+      # The name of the file, not a secret.
+      SECRETS_ENV_FILE: /run/YOUR_APP-secrets/.env
+    volumes:
+      # The whole folder, read-only, not the single file: a commit replaces the file.
+      - /run/YOUR_APP-secrets:/run/YOUR_APP-secrets:ro
+      - ./with-secrets.sh:/ros/with-secrets.sh:ro
+    restart: unless-stopped
+    # Not a normal user inside? Then see Section 9.7 for who may read the file.
+    # user: "UID:GID"
