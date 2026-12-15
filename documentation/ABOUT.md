@@ -103,5 +103,6 @@ plaintext secrets (root, one-time)
 YOUR_APP_DIR/.env  ->  /run/YOUR_APP-secrets/.env
     |
     v
-application reads .env normally (docker compose --env-file, dotenv, etc.)
+application reads .env normally (dotenv, or a program that reads the file itself;
+containers need the extra care of Section 9, not docker compose --env-file)
 ```

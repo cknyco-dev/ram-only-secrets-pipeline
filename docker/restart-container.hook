@@ -1,0 +1,26 @@
+#!/bin/sh
+# Example hook for YOUR_APP-secrets-commit (documentation/CONTAINERS.md, Section 9).
+# Install as /etc/ram-only-secrets/commit.d/50-restart-YOUR_CONTAINER, root:root, 0750.
+#
+# YOUR_APP-secrets-commit calls it after a successful commit as:
+#   HOOK committed YOUR_APP
+# It gets the event and the instance name, never a value, and no terminal.
+# It runs as root, has 60 seconds, then SIGTERM, and SIGKILL 10 seconds later.
+# A failing hook is logged and never undoes the commit.
+#
+# This one restarts one container that reads its values with
+# docker/with-secrets.sh at every start. Pick ONE of the three commands.
+[ "$1" = committed ] && [ "$2" = YOUR_APP ] || exit 0
+
+# 1. Docker Engine, running as root:
+exec docker restart YOUR_CONTAINER
+
+# 2. Rootless Docker, run by YOUR_APP_USER (replace 1001 by its numeric UID):
+#exec runuser -u YOUR_APP_USER -- env DOCKER_HOST=unix:///run/user/1001/docker.sock docker restart YOUR_CONTAINER
+
+# 3. A container that Docker Compose manages (keep the project folder as it is):
+#cd /path/to/YOUR_APP_DIR && exec docker compose restart YOUR_SERVICE
+
+# A restart that takes longer than 60 seconds: let systemd do it in the
+# background, so this hook ends at once:
+#exec systemd-run --no-block --collect docker restart YOUR_CONTAINER
