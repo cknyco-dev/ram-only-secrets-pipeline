@@ -972,6 +972,8 @@ EDIT_FILE=/run/${APP}-secrets-edit/env.edit
 BLOB=/etc/credstore.encrypted/${APP}-env
 GUARD=/usr/local/sbin/${APP}-secrets-guard
 INSTALLER=/root/ram-only-secrets-install.sh
+HOOK_DIR=/etc/ram-only-secrets/commit.d
+HOOK_OWNER=0
 # Same string as in ${APP}-secrets-open.
 MARK='#### ${APP}-secrets-open: everything from this line down is NOT committed ####'
 
@@ -983,6 +985,38 @@ fi
 # Same core dump protection as in ${APP}-secrets-open (see the comment
 # there); here it covers systemd-creds encrypt, which reads the plaintext.
 if [ -e /proc/\$\$/coredump_filter ]; then echo 0 > /proc/\$\$/coredump_filter; fi
+
+say() { printf '%s\n' "\$*"; logger -t ${APP}-secrets-commit -- "\$*" 2>/dev/null || true; }
+
+# After a successful commit, every executable file in HOOK_DIR is called as
+#   HOOK committed APP
+# (documentation/COMPONENTS.md Section 4.4). Same rules as the drift hooks:
+# a hook must be root's alone, as must the directory, because anyone who
+# could change a hook would run code as root. A hook gets no values and no
+# names, and no terminal input. The commit has already happened, so a
+# hook that fails is reported and never undoes anything.
+HOOKS_RAN=0 HOOKS_FAILED=0
+run_hooks() {
+  [ -d "\$HOOK_DIR" ] || return 0
+  if [ "\$(stat -c %u "\$HOOK_DIR")" != "\$HOOK_OWNER" ] || [ -n "\$(find "\$HOOK_DIR" -maxdepth 0 -perm /022)" ]; then
+    say "not running hooks: \$HOOK_DIR is not root-owned, or others can write to it"
+    HOOKS_FAILED=\$((HOOKS_FAILED + 1))
+    return 0
+  fi
+  for h in "\$HOOK_DIR"/*; do
+    [ -f "\$h" ] || continue
+    [ -x "\$h" ] || continue
+    if [ "\$(stat -c %u "\$h")" != "\$HOOK_OWNER" ] || [ -n "\$(find "\$h" -perm /022)" ]; then
+      say "skipping hook \$h: not root-owned, or others can write to it"
+      HOOKS_FAILED=\$((HOOKS_FAILED + 1))
+      continue
+    fi
+    HOOKS_RAN=\$((HOOKS_RAN + 1))
+    # SIGTERM after 60 seconds, SIGKILL 10 seconds later: a hook that
+    # ignores SIGTERM must not hold up the hooks after it.
+    timeout -k 10 60 "\$h" "\$@" </dev/null || { say "hook \$h failed (exit \$?)"; HOOKS_FAILED=\$((HOOKS_FAILED + 1)); }
+  done
+}
 
 # Whatever stops this script before the shred below, say where the
 # plaintext still is.
@@ -1038,6 +1072,10 @@ rmdir "\$EDIT_DIR" 2>/dev/null || true
 systemctl restart "${APP}-secrets.service"
 "\$GUARD" status "/run/${APP}-secrets" || true
 
+# The new values are in RAM now: let the user's own steps use them, for
+# example restarting a container that reads its values only at start.
+run_hooks committed "${APP}"
+
 # Same backstop cleanup as -secrets-open -- see the comment there.
 if [ -e "\$INSTALLER" ] && ! git -C "\$(dirname "\$INSTALLER")" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
   rm -f "\$INSTALLER"
@@ -1045,7 +1083,14 @@ fi
 
 echo
 echo "Committed. Blob re-encrypted and the RAM copy has been refreshed."
-echo "Remember to recreate any already-running service that needs the new value."
+if [ "\$HOOKS_RAN" -gt 0 ]; then
+  echo "Ran \$HOOKS_RAN hook(s) from \$HOOK_DIR."
+else
+  echo "Remember to restart any already-running service that reads its values only when it starts, or let a hook in \$HOOK_DIR do it (Section 4.4)."
+fi
+if [ "\$HOOKS_FAILED" -gt 0 ]; then
+  echo "WARNING: \$HOOKS_FAILED hook problem(s), see above. The commit itself succeeded." >&2
+fi
 echo
 echo "New blob checksum (sha256) -- for the verification step in Section 6:"
 sha256sum "\$BLOB"
@@ -1169,7 +1214,7 @@ if [ -e /proc/\$\$/coredump_filter ]; then echo 0 > /proc/\$\$/coredump_filter; 
 # Started by the .path unit: let a burst of writes settle first.
 if [ "\${1:-}" = --wait ]; then sleep "\${2:-15}"; fi
 
-say() { echo "\$*"; logger -t ${APP}-secrets-drift -- "\$*" 2>/dev/null || true; }
+say() { printf '%s\n' "\$*"; logger -t ${APP}-secrets-drift -- "\$*" 2>/dev/null || true; }
 
 # Hooks must be root's alone: a hook anyone else could change would run as
 # root. The directory is checked the same way.
@@ -1307,7 +1352,7 @@ WantedBy=timers.target
 UNIT_EOF
 
 # Shared by every instance; hooks are root's own (Section 4.6).
-install -d -m 0755 /etc/ram-only-secrets/drift.d
+install -d -m 0755 /etc/ram-only-secrets/drift.d /etc/ram-only-secrets/commit.d
 echo "Installed /usr/local/sbin/${APP}-secrets-drift and its .service, .path and .timer"
 
 # --- 3. credstore directory ---

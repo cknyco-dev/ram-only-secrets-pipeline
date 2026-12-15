@@ -513,6 +513,8 @@ EDIT_FILE=/run/YOUR_APP-secrets-edit/env.edit
 BLOB=/etc/credstore.encrypted/YOUR_APP-env
 GUARD=/usr/local/sbin/YOUR_APP-secrets-guard
 INSTALLER=/root/ram-only-secrets-install.sh
+HOOK_DIR=/etc/ram-only-secrets/commit.d
+HOOK_OWNER=0
 # Same string as in YOUR_APP-secrets-open.
 MARK='#### YOUR_APP-secrets-open: everything from this line down is NOT committed ####'
 
@@ -524,6 +526,38 @@ fi
 # Same core dump protection as in YOUR_APP-secrets-open (see the comment
 # there); here it covers systemd-creds encrypt, which reads the plaintext.
 if [ -e /proc/$$/coredump_filter ]; then echo 0 > /proc/$$/coredump_filter; fi
+
+say() { printf '%s\n' "$*"; logger -t YOUR_APP-secrets-commit -- "$*" 2>/dev/null || true; }
+
+# After a successful commit, every executable file in HOOK_DIR is called as
+#   HOOK committed APP
+# (documentation/COMPONENTS.md Section 4.4). Same rules as the drift hooks:
+# a hook must be root's alone, as must the directory, because anyone who
+# could change a hook would run code as root. A hook gets no values and no
+# names, and no terminal input. The commit has already happened, so a
+# hook that fails is reported and never undoes anything.
+HOOKS_RAN=0 HOOKS_FAILED=0
+run_hooks() {
+  [ -d "$HOOK_DIR" ] || return 0
+  if [ "$(stat -c %u "$HOOK_DIR")" != "$HOOK_OWNER" ] || [ -n "$(find "$HOOK_DIR" -maxdepth 0 -perm /022)" ]; then
+    say "not running hooks: $HOOK_DIR is not root-owned, or others can write to it"
+    HOOKS_FAILED=$((HOOKS_FAILED + 1))
+    return 0
+  fi
+  for h in "$HOOK_DIR"/*; do
+    [ -f "$h" ] || continue
+    [ -x "$h" ] || continue
+    if [ "$(stat -c %u "$h")" != "$HOOK_OWNER" ] || [ -n "$(find "$h" -perm /022)" ]; then
+      say "skipping hook $h: not root-owned, or others can write to it"
+      HOOKS_FAILED=$((HOOKS_FAILED + 1))
+      continue
+    fi
+    HOOKS_RAN=$((HOOKS_RAN + 1))
+    # SIGTERM after 60 seconds, SIGKILL 10 seconds later: a hook that
+    # ignores SIGTERM must not hold up the hooks after it.
+    timeout -k 10 60 "$h" "$@" </dev/null || { say "hook $h failed (exit $?)"; HOOKS_FAILED=$((HOOKS_FAILED + 1)); }
+  done
+}
 
 # Whatever stops this script before the shred below, say where the
 # plaintext still is.
@@ -579,6 +613,10 @@ rmdir "$EDIT_DIR" 2>/dev/null || true
 systemctl restart "YOUR_APP-secrets.service"
 "$GUARD" status "/run/YOUR_APP-secrets" || true
 
+# The new values are in RAM now: let the user's own steps use them, for
+# example restarting a container that reads its values only at start.
+run_hooks committed "YOUR_APP"
+
 # Same backstop cleanup as -secrets-open -- see the comment there.
 if [ -e "$INSTALLER" ] && ! git -C "$(dirname "$INSTALLER")" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
   rm -f "$INSTALLER"
@@ -586,7 +624,14 @@ fi
 
 echo
 echo "Committed. Blob re-encrypted and the RAM copy has been refreshed."
-echo "Remember to recreate any already-running service that needs the new value."
+if [ "$HOOKS_RAN" -gt 0 ]; then
+  echo "Ran $HOOKS_RAN hook(s) from $HOOK_DIR."
+else
+  echo "Remember to restart any already-running service that reads its values only when it starts, or let a hook in $HOOK_DIR do it (Section 4.4)."
+fi
+if [ "$HOOKS_FAILED" -gt 0 ]; then
+  echo "WARNING: $HOOKS_FAILED hook problem(s), see above. The commit itself succeeded." >&2
+fi
 echo
 echo "New blob checksum (sha256) -- for the verification step in Section 6:"
 sha256sum "$BLOB"
@@ -623,6 +668,38 @@ case "$CONFIRM" in
 esac
 ```
 <!-- helper-commit: end -->
+
+**Hooks after a commit.** A running application keeps the values it got at
+its start (an environment variable is copied into the process once), so a
+commit changes nothing for it until it starts again. The commit script
+knows nothing about your application. Instead, after it has restarted
+`YOUR_APP-secrets.service`, it runs every executable file in
+`/etc/ram-only-secrets/commit.d/`, built like the drift hooks of Section
+4.6:
+
+```
+HOOK committed APP
+```
+
+`APP` is the instance name. A hook gets no value, no name of a secret and
+no terminal (its standard input is `/dev/null`). It runs as root, and only
+if it and the directory are owned by root and nobody else can write to
+them; anything else is skipped and reported. Each hook gets 60 seconds,
+then SIGTERM, and SIGKILL 10 seconds later. A hook that fails is logged
+(`journalctl -t YOUR_APP-secrets-commit`) and shown in the commit's
+output, and does not stop the other hooks. It never undoes the commit: the
+new blob is already written and the RAM copy already replaced. A hook is
+yours to write; the core knows nothing about what your application is or
+how to restart it. Without a hook, the script only reminds you to restart
+whatever needs the new value. A minimal hook that restarts a service of
+this instance:
+
+```sh
+#!/bin/sh
+# /etc/ram-only-secrets/commit.d/50-restart -- root:root 0750
+[ "$1" = committed ] && [ "$2" = YOUR_APP ] || exit 0
+exec systemctl restart YOUR_APP.service
+```
 
 A script is a child process: it cannot reach into your interactive
 shell's in-memory history and erase it for you, no matter what it prints.
@@ -1574,7 +1651,7 @@ if [ -e /proc/$$/coredump_filter ]; then echo 0 > /proc/$$/coredump_filter; fi
 # Started by the .path unit: let a burst of writes settle first.
 if [ "${1:-}" = --wait ]; then sleep "${2:-15}"; fi
 
-say() { echo "$*"; logger -t YOUR_APP-secrets-drift -- "$*" 2>/dev/null || true; }
+say() { printf '%s\n' "$*"; logger -t YOUR_APP-secrets-drift -- "$*" 2>/dev/null || true; }
 
 # Hooks must be root's alone: a hook anyone else could change would run as
 # root. The directory is checked the same way.
