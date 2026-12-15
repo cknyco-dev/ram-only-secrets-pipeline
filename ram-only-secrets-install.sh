@@ -986,7 +986,7 @@ fi
 # there); here it covers systemd-creds encrypt, which reads the plaintext.
 if [ -e /proc/\$\$/coredump_filter ]; then echo 0 > /proc/\$\$/coredump_filter; fi
 
-say() { echo "\$*"; logger -t ${APP}-secrets-commit -- "\$*" 2>/dev/null || true; }
+say() { printf '%s\n' "\$*"; logger -t ${APP}-secrets-commit -- "\$*" 2>/dev/null || true; }
 
 # After a successful commit, every executable file in HOOK_DIR is called as
 #   HOOK committed APP
@@ -1214,7 +1214,7 @@ if [ -e /proc/\$\$/coredump_filter ]; then echo 0 > /proc/\$\$/coredump_filter; 
 # Started by the .path unit: let a burst of writes settle first.
 if [ "\${1:-}" = --wait ]; then sleep "\${2:-15}"; fi
 
-say() { echo "\$*"; logger -t ${APP}-secrets-drift -- "\$*" 2>/dev/null || true; }
+say() { printf '%s\n' "\$*"; logger -t ${APP}-secrets-drift -- "\$*" 2>/dev/null || true; }
 
 # Hooks must be root's alone: a hook anyone else could change would run as
 # root. The directory is checked the same way.
