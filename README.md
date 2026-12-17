@@ -235,26 +235,21 @@ at every start. After a commit, a small hook in
 
 ## Backup & disaster recovery
 
-> **Two different things end up in your password manager here — know which
-> one actually saves you.**
+> **Save these in your password manager — the installer's last screen shows
+> them.**
 >
-> - **The plaintext `KEY=value` lines** (typed during setup, and again on
->   every edit) are what disaster recovery depends on *by default*
->   ([`DISASTER-RECOVERY.md` §8.1](documentation/DISASTER-RECOVERY.md)) —
->   no host key needed, works on any new host. **This is the one that must
->   never be skipped.**
-> - **The encrypted blob** (base64, printed after every commit) is
->   ciphertext bound to *this specific host's* own key. Saving it to your
->   password manager does **not**, by itself, protect you from losing this
->   host — without the host's own key too (an explicit, optional step,
->   [`BACKUP.md` §7.5](documentation/BACKUP.md#75-optional-backing-up-the-host-key-itself-for-faster-disaster-recovery)),
->   that blob is exactly as useless as leaving it on disk. Paired with a
->   host-key backup, it becomes a faster recovery path
->   ([`DISASTER-RECOVERY.md` §8.2](documentation/DISASTER-RECOVERY.md)) —
->   without one, it's not a safety net at all.
->
-> If you only ever save one of these, save the plaintext values — that's
-> the one with no strings attached.
+> - **The plain `KEY=value` lines** (typed during setup, and again on every
+>   edit). They work on any new server. **Never skip these.**
+> - **The Credstore blob (base64)**, printed after every commit. On its own it
+>   opens only on the server that made it.
+> - **The Secret Encrypting Key** and the server's **machine ID**, once. With
+>   them and the blob you open every secret on a new server without typing the
+>   values again. Key and blob together decrypt everything, so keep them in the
+>   password manager, never in a repository. You may skip the key. On a server
+>   with a TPM2 chip this path does not exist
+>   ([`BACKUP.md` §7.5](documentation/BACKUP.md#75-the-secret-encrypting-key-saving-it-or-not)).
+> - **The two commands** to change values later: `sudo YOUR_APP-secrets-open`,
+>   then `sudo YOUR_APP-secrets-commit`.
 
 This pipeline gets secrets off disk; backing them up is a separate,
 explicit responsibility — nothing here does it for you automatically.
@@ -266,8 +261,8 @@ explicit responsibility — nothing here does it for you automatically.
   — proving a saved backup actually decrypts correctly, before you need it
   for real.
 - [`documentation/DISASTER-RECOVERY.md`](documentation/DISASTER-RECOVERY.md)
-  — rebuilding on a different server, both with and without a host-key
-  backup.
+  — rebuilding on a different server, both with and without the Secret
+  Encrypting Key.
 
 ## Documentation
 
@@ -278,7 +273,7 @@ explicit responsibility — nothing here does it for you automatically.
 | [`documentation/INSTALLATION-AND-OPERATION.md`](documentation/INSTALLATION-AND-OPERATION.md) | Prerequisites, one-time setup (manual and via the installer), and day-to-day secret rotation |
 | [`documentation/CONTAINERS.md`](documentation/CONTAINERS.md) | Docker and Podman: where each way of handing over a value ends up, a check to run yourself, the start script, the commit hook, limits, migration |
 | [`documentation/VERIFYING-SAVED-BACKUP.md`](documentation/VERIFYING-SAVED-BACKUP.md) | Proving a saved backup is actually correct |
-| [`documentation/BACKUP.md`](documentation/BACKUP.md) | Password manager choice, what to store and when, host-key backup tradeoffs |
+| [`documentation/BACKUP.md`](documentation/BACKUP.md) | Password manager choice, what to store and when, saving the Secret Encrypting Key |
 | [`documentation/DISASTER-RECOVERY.md`](documentation/DISASTER-RECOVERY.md) | Rebuilding on a different server |
 
 Read them in the order listed on a first pass — each assumes the last.
@@ -343,12 +338,11 @@ Read them in the order listed on a first pass — each assumes the last.
 - Review the installer and every generated unit/script before running
   them as root, the same as you would with any script you didn't write
   yourself.
-- The encrypted bundle (`/etc/credstore.encrypted/YOUR_APP-env`) is safe
-  to commit or leave on disk — it's ciphertext bound to the host's own
-  key, not useful by itself to anyone who copies it without the host too.
-  The one deliberate exception (optionally backing up the host key itself)
-  is documented, tradeoffs included, in
-  [`documentation/BACKUP.md`](documentation/BACKUP.md#75-optional-backing-up-the-host-key-itself-for-faster-disaster-recovery).
+- The encrypted bundle (`/etc/credstore.encrypted/YOUR_APP-env`) is safe to
+  leave on this server's disk: it is ciphertext bound to the host's own key.
+  Do not commit it to a repository: with the Secret Encrypting Key it opens,
+  and a repository never forgets
+  ([`documentation/BACKUP.md` §7.5](documentation/BACKUP.md#75-the-secret-encrypting-key-saving-it-or-not)).
 - **Found a real security gap in this pattern?** Don't post exploit
   details in a public issue — see [`SECURITY.md`](SECURITY.md) for how to
   report it privately instead.

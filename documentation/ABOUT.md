@@ -23,8 +23,8 @@ A two-stage secrets pipeline:
 
 1. **At rest**: secret values live as one `systemd-creds`-encrypted
    ciphertext blob on normal persistent disk. Reading it requires the host's
-   own local credential key — the blob is useless if copied to another
-   machine.
+   own local credential key — the blob is useless on its own if copied to
+   another machine.
 2. **At runtime**: a root-owned, one-time (`oneshot`) systemd service
    decrypts that blob into `/run/` — a `tmpfs` RAM-backed filesystem, on
    Linux 6.4 and later a dedicated one mounted with `noswap` — as a plain
@@ -78,10 +78,11 @@ A two-stage secrets pipeline:
   automatically at boot, ordered before whatever consumes it.
 - **Host-bound by design, not a limitation to work around.** `systemd-creds`
   derives its key from the local machine
-  (`/var/lib/systemd/credential.secret`, or a TPM if present). The encrypted
-  blob is *only* decryptable on the host that encrypted it — a feature for
-  this threat model, but it means **the blob itself is not a portable
-  backup** — see Section 7.
+  (`/var/lib/systemd/credential.secret`, and a TPM2 chip if present). The
+  encrypted blob on its own is *only* decryptable on the host that encrypted
+  it — a feature for this threat model, and it means **the blob alone is not a
+  portable backup**. With the Secret Encrypting Key and the machine ID it is
+  (not with a TPM2 chip) — see Section 7.5.
 - **No new infrastructure.** `systemd-creds` has shipped as part of `systemd`
   since v250, actively developed since — nothing extra to install on most
   current Linux servers.

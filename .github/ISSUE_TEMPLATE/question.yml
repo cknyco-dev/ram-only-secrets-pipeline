@@ -6,6 +6,6 @@ body:
     id: question
     attributes:
       label: What's unclear?
-      description: Link the specific section if you can (e.g. documentation/BACKUP.md#75-optional-backing-up-the-host-key-itself-for-faster-disaster-recovery).
+      description: Link the specific section if you can (e.g. documentation/BACKUP.md#75-the-secret-encrypting-key-saving-it-or-not).
     validations:
       required: true

@@ -1204,6 +1204,155 @@ else
   skipped "start script --files on a tmpfs" "needs Linux with a tmpfs at /dev/shm"
 fi
 
+echo "# installer: the save-these-values block"
+
+# The block is cut out of the installer and run on its own with made-up files: a
+# made-up key, a made-up machine ID and blobs that carry only a key-type ID. It
+# runs with a PATH that holds nothing but stand-ins which write down their
+# arguments, in an empty folder, so that a value passed to a program, or written
+# to a file, is found.
+awk '/^# --- save block begin ---$/ {f=1} f {print} /^# --- save block end ---$/ {exit}' "$INSTALLER" > "$T/save.sh"
+expect "installer has a save block" grep -q '^save_block() {$' "$T/save.sh"
+SB=$T/sb
+mkdir -p "$SB/bin" "$SB/work" "$SB/etc"
+# bytes HEX: the bytes written in hex.
+bytes() {
+  bh=$1
+  while [ -n "$bh" ]; do
+    b=${bh%"${bh#??}"}
+    bh=${bh#??}
+    # shellcheck disable=SC2059
+    printf "\\$(printf '%03o' "0x$b")"
+  done
+}
+mkblob() { { bytes "$1"; printf 'made-up ciphertext'; } | base64 | tr -d '\n' > "$2"; }
+mkblob 5a1c6a86df9d4096b1d5a65e0862f19a "$SB/etc/myapp-env"
+mkblob 55b9ed1d38594d43a8319d2ebb332ac6 "$SB/host-scoped.blob"
+mkblob 93a894094874449090caf2fc93cab553 "$SB/hosttpm.blob"
+mkblob af4950a849134eb1a73846304ff30c05 "$SB/hosttpmpk.blob"
+mkblob 0c7cc07b117645919c4b0bea08bc20fe "$SB/tpm.blob"
+mkblob faf7eb9341e3412ca1a436f95a29362f "$SB/tpmpk.blob"
+mkblob 058469daf6f54324800549da0f8ea2fb "$SB/null.blob"
+mkblob 00000000000000000000000000000000 "$SB/other.blob"
+printf 'MADE-UP-KEY-not-a-real-host-secret' > "$SB/credential.secret"
+printf '0123456789abcdef0123456789abcdef\n' > "$SB/mid"
+KEY_B64=$(base64 < "$SB/credential.secret" | tr -d '\n')
+BLOB_B64=$(base64 < "$SB/etc/myapp-env" | tr -d '\n')
+# Each stand-in writes down its arguments, then runs the real program.
+# base64 takes -d, -w0 and a FILE as GNU does, also where the real one is BSD's.
+for tool in od tr cut cat sha256sum; do
+  printf '#!/bin/sh\necho "%s $*" >> "%s/args"\nexec "%s" "$@"\n' "$tool" "$SB" "$(command -v "$tool")" > "$SB/bin/$tool"
+done
+cat > "$SB/bin/base64" <<B64_EOF
+#!/bin/sh
+echo "base64 \$*" >> "$SB/args"
+dec= file=-
+for a in "\$@"; do case \$a in -d) dec=-d ;; -w0) ;; *) file=\$a ;; esac; done
+[ "\$file" = - ] || exec < "\$file"
+# Decoded bytes are not text: BSD's tr refuses them in a UTF-8 locale.
+if [ -n "\$dec" ]; then exec $(command -v base64) -d; fi
+$(command -v base64) | $(command -v tr) -d '\\n'
+B64_EOF
+chmod 755 "$SB/bin/"*
+sed -e "s|^KEY_FILE=.*|KEY_FILE=$SB/credential.secret|" -e "s|^MID_FILE=.*|MID_FILE=$SB/mid|" \
+    -e '/^save_block "/d' "$T/save.sh" > "$T/save.pipe"
+# The same, told that it has a terminal.
+{ cat "$T/save.pipe"; echo 'on_terminal() { true; }'; } > "$T/save.tty"
+SB_SH=$(command -v sh)
+# sb FIXTURE BLOB ANSWERS
+sb() {
+  rm -rf "$SB/work" "$SB/args"
+  mkdir -p "$SB/work"
+  printf '%b' "$3" | (cd "$SB/work" && env PATH="$SB/bin" HOME="$SB/work" TMPDIR="$SB/work" \
+    "$SB_SH" -c ". '$T/$1'; save_block '$2' myapp myuser")
+}
+shows_key() { grep -qF "$KEY_B64" "$T/out"; }
+no_key() { ! shows_key; }
+# nothing the block ran was given the key or the blob, and no file holds them
+no_leak() {
+  not_grep -F -e "$KEY_B64" -e "$BLOB_B64" -e 'MADE-UP-KEY' "$SB/args" &&
+    ! grep -rqF -e "$KEY_B64" -e "$BLOB_B64" "$SB" 2> /dev/null &&
+    [ -z "$(ls -A "$SB/work")" ]
+}
+BLOB=$SB/etc/myapp-env
+
+t "save block (host key): every part, the labels, the commands, the restore pointer" 0 \
+  "*Save these in your password manager*together*plain KEY=value lines always work*1) Secret Encrypting Key*Type y and Enter*checksum, only for checking*SAVE THIS LINE, the Secret Encrypting Key:*2) Credstore blob (base64)*checksum, only for checking*SAVE THIS LINE, the Credstore blob of myapp:*3) Machine ID -- SAVE THIS LINE*0123456789abcdef0123456789abcdef*sudo myapp-secrets-open*sudo myapp-secrets-commit*5) Check what you saved*To restore on a new server (app myapp, user myuser)*DISASTER-RECOVERY.md*Have you saved them*" \
+  sb save.tty "$BLOB" 'y\ny\n'
+expect "save block: a clear yes shows the key" shows_key
+expect "save block: the blob is shown as the backup line of Section 8.2" grep -qxF "$BLOB_B64" "$T/out"
+expect "save block: no program got the key or the blob, and no file holds them" no_leak
+expect "save block: every program it needs has a stand-in" not_grep -F 'not found' "$T/out"
+for yes in 'Y' 'yes'; do
+  sb save.tty "$BLOB" "$yes\ny\n" > "$T/out" 2>&1
+  expect "save block: '$yes' shows the key" shows_key
+done
+for no in 'n' 'no' 's' '' 'yess' 'show' ' '; do
+  sb save.tty "$BLOB" "$no\ny\n" > "$T/out" 2>&1
+  expect "save block: '$no' does not show the key" no_key
+done
+sb save.tty "$BLOB" '' > "$T/out" 2>&1
+expect "save block: end of input does not show the key" no_key
+t "save block: a skipped key says how to show it later" 0 "*Skipped*sudo base64 -w0 $SB/credential.secret*" sb save.tty "$BLOB" 'n\ny\n'
+t "save block: output into a pipe or a file never shows the key" 0 "*does not go to a terminal*" sb save.pipe "$BLOB" 'y\ny\n'
+expect "save block: nothing of the key in a piped run" no_key
+t "save block: answering no to 'saved?' says to save first" 0 "*Save them now*" sb save.tty "$BLOB" 'n\nn\n'
+t "save block: the scoped host key counts as the host key" 0 "*together*3) Machine ID -- SAVE THIS LINE*" sb save.tty "$SB/host-scoped.blob" 'n\ny\n'
+for k in hosttpm hosttpmpk tpm tpmpk; do
+  t "save block ($k): says nothing restores elsewhere and saves no key or machine ID" 0 \
+    "*TPM2 chip*does NOT*open on another server*plain KEY=value*nothing to save*Machine ID -- not needed*" sb save.tty "$SB/$k.blob" 'y\ny\n'
+  expect "save block ($k): the key is not shown, even on 'y'" no_key
+done
+t "save block: an empty key is named as readable by anyone" 0 "*WARNING*EMPTY key*nothing to save*" sb save.tty "$SB/null.blob" 'y\ny\n'
+expect "save block (empty key): the host key is not shown" no_key
+t "save block: an unknown key type is called unknown" 0 "*Could not tell which key*nothing to save*" sb save.tty "$SB/other.blob" 'y\ny\n'
+mv "$SB/credential.secret" "$SB/key.gone"
+t "save block: a missing key file is one clear line, the install goes on" 0 "*$SB/credential.secret is not there or cannot be read: nothing to save*2) Credstore blob*sudo myapp-secrets-commit*" sb save.tty "$BLOB" 'y\ny\n'
+mv "$SB/key.gone" "$SB/credential.secret"
+expect "save block: redirects only to /dev/null or the error stream" \
+  [ "$(sed -e 's/2> *\/dev\/null//g' -e 's/>&2//g' "$T/save.sh" | grep -v '^[[:space:]]*#' | grep -c '>')" = 0 ]
+expect "save block is the last thing before the installer removes itself" \
+  line_before "$INSTALLER" '^save_block "/etc/credstore[.]encrypted/[$][{]APP[}]-env" "[$]APP" "[$]APP_USER"$' '^# --- Self-delete'
+expect "installer checks for the tools the block needs" grep -qE '^for tool in .* od cut tr cat .*; do$' "$INSTALLER"
+expect "rendered -secrets-commit names the blob the same way" \
+  grep -qF 'Credstore blob (base64) -- it replaces the one in your password manager.' "$T/commit"
+expect "rendered -secrets-commit never prints the key" not_grep -F 'credential.secret' "$T/commit"
+expect "rendered -secrets-commit makes no claim about the key or the machine ID" not_grep -F 'machine ID' "$T/commit"
+
+# The check the screen prints: one saved value in, the name of what it is out.
+CHECK=$(sed -n '/^sudo bash -c /p' "$T/save.sh")
+VDOC=$REPO/documentation/VERIFYING-SAVED-BACKUP.md
+expect "the screen prints a one-line check" [ -n "$CHECK" ]
+expect "Section 6 prints the same check line" grep -qxF "$CHECK" "$VDOC"
+printf '%s\n' "$CHECK" | sed -e "s|/var/lib/systemd/credential.secret|$SB/credential.secret|" \
+  -e "s|/etc/credstore.encrypted/|$SB/etc/|" > "$T/check.sh"
+mkdir -p "$SB/sudo"
+printf '#!/bin/sh\nexec "$@"\n' > "$SB/sudo/sudo"
+chmod 755 "$SB/sudo/sudo"
+chk() { printf '%s\n' "$1" | PATH=$SB/sudo:$PATH sh "$T/check.sh"; }
+if command -v bash > /dev/null 2>&1; then
+  t "check: the saved key is named" 0 "*MATCH: your Secret Encrypting Key*" chk "$KEY_B64"
+  t "check: the saved blob is named with its app" 0 "*MATCH: the Credstore blob of myapp*" chk "$BLOB_B64"
+  t "check: a checksum saved instead of a value does not match" 0 "*NO MATCH*" chk "$(sha256sum < "$SB/etc/myapp-env" | cut -d' ' -f1)"
+  t "check: a cut value does not match" 0 "*NO MATCH*" chk "${KEY_B64%????}"
+  t "check: nothing pasted does not match" 0 "*NO MATCH*" chk ""
+  awk 'BEGIN { for (i = 0; i < 4112; i++) printf "%c", 33 + i % 90 }' > "$SB/credential.secret"
+  t "check: a key of the real size (5484 characters) is named" 0 "*MATCH: your Secret Encrypting Key*" chk "$(base64 < "$SB/credential.secret" | tr -d '\n')"
+  printf 'MADE-UP-KEY-not-a-real-host-secret' > "$SB/credential.secret"
+else
+  skipped "check line" "needs bash"
+fi
+
+# INSTALLATION-AND-OPERATION.md Section 5.0 shows the final screen as printed.
+awk '$0 == "<!-- final-screen: begin -->" {f=1; next} $0 == "<!-- final-screen: end -->" {f=0} f' \
+  "$REPO/documentation/INSTALLATION-AND-OPERATION.md" | sed '1{/^```/d;}' | sed '${/^```/d;}' > "$T/screen.doc"
+sb save.tty "$BLOB" 'y\ny\n' > "$T/screen" 2>&1
+sed -e "s|$SB/mid|/etc/machine-id|g" -e "s|$SB/credential.secret|/var/lib/systemd/credential.secret|g" "$T/screen" |
+  # what the terminal adds: the "y" and Enter after each question
+  awk 'NR == 1 && $0 == "" { next }
+       { sub(/anything else skips[)]: /, "anything else skips): y\n"); sub(/\[y\/N\] /, "[y/N] y\n"); print }' > "$T/screen.norm"
+expect "Section 5.0 shows the final screen as the installer prints it" cmp -s "$T/screen.norm" "$T/screen.doc"
+
 echo "# syntax and lint"
 
 for s in sh dash bash ksh; do
