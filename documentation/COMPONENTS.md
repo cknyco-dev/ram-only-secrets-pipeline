@@ -636,16 +636,14 @@ echo
 echo "New blob checksum (sha256) -- for the verification step in Section 6:"
 sha256sum "$BLOB"
 echo
-echo "New blob, base64 -- useful ONLY paired with a host-key backup"
-echo "(Section 7.5, optional). Without that key it's exactly as useless as"
-echo "leaving it on disk. The plaintext values you just edited, not this"
-echo "blob, are what disaster recovery depends on by default (Section 8.1)"
-echo "-- make sure your saved copy of those is current too, not just this."
-echo "Copy this ENTIRE line into your password manager now:"
+echo "Credstore blob (base64) -- it replaces the one in your password manager."
+echo "Nothing else you saved changes (Section 7.5)."
+echo "Keep your saved plain values current too (Section 8.1). Never put the blob"
+echo "into a repository. Copy this ENTIRE line into your password manager now:"
 base64 -w0 "$BLOB"; echo
 echo
 
-printf 'Have you copied the base64 blob above into your password manager and verified it per Section 6? [y/N] '
+printf 'Have you saved the Credstore blob above in your password manager and verified it per Section 6? [y/N] '
 read -r CONFIRM
 case "$CONFIRM" in
   [yY]*)

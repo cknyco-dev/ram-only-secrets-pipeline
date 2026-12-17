@@ -740,7 +740,7 @@ if ! command -v systemd-creds >/dev/null 2>&1; then
   FAIL=1
 fi
 
-for tool in shred base64 sha256sum install stat readlink timeout getent nano systemctl; do
+for tool in shred base64 od cut tr cat sha256sum install stat readlink timeout getent nano systemctl; do
   if ! command -v "$tool" >/dev/null 2>&1; then
     echo "MISSING: $tool" >&2
     FAIL=1
@@ -1095,16 +1095,14 @@ echo
 echo "New blob checksum (sha256) -- for the verification step in Section 6:"
 sha256sum "\$BLOB"
 echo
-echo "New blob, base64 -- useful ONLY paired with a host-key backup"
-echo "(Section 7.5, optional). Without that key it's exactly as useless as"
-echo "leaving it on disk. The plaintext values you just edited, not this"
-echo "blob, are what disaster recovery depends on by default (Section 8.1)"
-echo "-- make sure your saved copy of those is current too, not just this."
-echo "Copy this ENTIRE line into your password manager now:"
+echo "Credstore blob (base64) -- it replaces the one in your password manager."
+echo "Nothing else you saved changes (Section 7.5)."
+echo "Keep your saved plain values current too (Section 8.1). Never put the blob"
+echo "into a repository. Copy this ENTIRE line into your password manager now:"
 base64 -w0 "\$BLOB"; echo
 echo
 
-printf 'Have you copied the base64 blob above into your password manager and verified it per Section 6? [y/N] '
+printf 'Have you saved the Credstore blob above in your password manager and verified it per Section 6? [y/N] '
 read -r CONFIRM
 case "\$CONFIRM" in
   [yY]*)
@@ -1393,9 +1391,8 @@ printf 'Have you saved each individual secret value you just typed into your pas
 read -r VALUES_SAVED
 case "$VALUES_SAVED" in
   [yY]*) ;;
-  *) echo "Not blocking on this -- but these values, not the encrypted blob," >&2
-     echo "are what disaster recovery actually depends on by default when" >&2
-     echo "this host is lost (Section 8.1). Go back and save them now." >&2 ;;
+  *) echo "Not blocking on this -- but these values always work when this server" >&2
+     echo "is lost, with or without anything else (Section 8.1). Save them now." >&2 ;;
 esac
 
 # umask 077: the blob gets the same mode here as after -secrets-commit.
@@ -1415,27 +1412,7 @@ ls -l "/run/${APP}-secrets/.env"
 # directory; the unit's journal says why: journalctl -u ${APP}-secrets.service
 "$GUARD" status "/run/${APP}-secrets"
 
-# --- 7. First backup ---
-echo
-echo "== First backup -- useful ONLY paired with a host-key backup"
-echo "(Section 7.5, optional). Without that key it's exactly as useless as"
-echo "leaving it on disk -- the plaintext values from step 4, already saved"
-echo "to your password manager, are what disaster recovery depends on by"
-echo "default (Section 8.1), not this blob. =="
-echo "Copy this into your password manager now anyway (Section 7.2) --"
-echo "it's what makes the faster recovery path possible if you ever add"
-echo "the host-key backup later:"
-sha256sum "/etc/credstore.encrypted/${APP}-env"
-base64 -w0 "/etc/credstore.encrypted/${APP}-env"; echo
-echo
-printf 'Have you copied the base64 blob above into your password manager and verified it per Section 6? [y/N] '
-read -r BLOB_SAVED
-case "$BLOB_SAVED" in
-  [yY]*) echo "Good." ;;
-  *) echo "Go back and save it now -- this blob also goes stale the moment" >&2
-     echo "you next run ${APP}-secrets-commit, so there's no 'later' here." >&2 ;;
-esac
-
+# --- 7. Remaining steps, then what to save ---
 echo
 echo "== Setup complete. Remaining steps this script does NOT do for you: =="
 echo "  - Symlink your app's own .env file:"
@@ -1443,8 +1420,128 @@ echo "      ln -s /run/${APP}-secrets/.env /path/to/your/app/.env"
 echo "  - Clear this session's shell history now, same as Section 5.2 step 10:"
 echo "      bash: history -c && history -w"
 echo "      zsh:  history -c && fc -W"
-echo "  - Consider Section 7.5 (optional credential.secret backup) before"
-echo "    you forget the host key exists -- read the tradeoff first."
+
+# --- save block begin ---
+# What to keep, and what each part is good for. Which key encrypted a blob is in
+# its first 16 bytes once decoded (systemd v259, src/shared/creds-util.h). The
+# "scoped" host IDs belong to per-user credentials, which this installer never
+# makes: such a blob also needs the same user name and UID to open.
+KEY_FILE=/var/lib/systemd/credential.secret
+MID_FILE=/etc/machine-id
+RESTORE_URL=https://github.com/cknyco-dev/ram-only-secrets-pipeline/blob/main/documentation/DISASTER-RECOVERY.md
+
+blob_kind() {
+  case $(base64 -d "$1" 2> /dev/null | od -An -v -tx1 -N16 | tr -d ' \n') in
+    5a1c6a86df9d4096b1d5a65e0862f19a | 55b9ed1d38594d43a8319d2ebb332ac6) echo host ;;
+    93a894094874449090caf2fc93cab553 | ef4ac13679a9480ea7db68897f9f165d | \
+    af4950a849134eb1a73846304ff30c05 | adbc4ca3efb64201ba881b6f2e4095ea) echo host+tpm2 ;;
+    0c7cc07b117645919c4b0bea08bc20fe | faf7eb9341e3412ca1a436f95a29362f) echo tpm2 ;;
+    058469daf6f54324800549da0f8ea2fb) echo null ;;
+    *) echo unknown ;;
+  esac
+}
+
+# The key is shown only to a person at a terminal: never into a pipe or a file.
+on_terminal() { [ -t 0 ] && [ -t 1 ]; }
+
+# The first field of sha256sum's line.
+checksum_of() { sha256sum "$1" | cut -d' ' -f1; }
+
+# save_block BLOB APP APP_USER. Nothing here goes to a file, a log or a command
+# argument: base64 and sha256sum get file names, and the output goes to this
+# terminal.
+save_block() {
+  sb_blob=$1 sb_app=$2 sb_user=$3
+  sb_kind=$(blob_kind "$sb_blob")
+  echo
+  echo "================== Save these in your password manager =================="
+  case $sb_kind in
+    host)
+      echo "With these you can open this app's secrets again, on this server or on"
+      echo "another one. The Secret Encrypting Key and the Credstore blob together"
+      echo "decrypt every secret: keep them in your password manager, never in a"
+      echo "repository." ;;
+    host+tpm2 | tpm2)
+      echo "This server has a TPM2 chip, and the blob is locked to it: it does NOT"
+      echo "open on another server, whatever you save. Never put the blob into a"
+      echo "repository." ;;
+    null)
+      echo "WARNING: this blob is encrypted with an EMPTY key: anyone who has it can"
+      echo "read your secrets. Do not copy it anywhere, and check systemd-creds on"
+      echo "this server (systemd-creds setup)." ;;
+    *)
+      echo "Could not tell which key encrypted the blob. Do not count on key and blob"
+      echo "to open your secrets elsewhere." ;;
+  esac
+  echo "Your plain KEY=value lines always work, on any server: keep them too."
+  echo
+  echo "1) Secret Encrypting Key -- one per server, the same for every app on it,"
+  echo "   never changes by itself"
+  if [ "$sb_kind" != host ]; then
+    echo "   nothing to save: a copy would not open this blob anywhere else."
+  elif [ ! -r "$KEY_FILE" ]; then
+    echo "   $KEY_FILE is not there or cannot be read: nothing to save."
+  elif ! on_terminal; then
+    echo "   not shown, because this output does not go to a terminal. Show it later with:"
+    echo "   sudo base64 -w0 $KEY_FILE; echo"
+  else
+    printf '   Show the key? It stays in the scrollback. Type y and Enter (anything else skips): '
+    read -r sb_answer || sb_answer=
+    case $sb_answer in
+      y | Y | yes)
+        echo "   checksum, only for checking (do not save this instead of the key):"
+        echo "   $(checksum_of "$KEY_FILE")"
+        echo "   SAVE THIS LINE, the Secret Encrypting Key:"
+        base64 -w0 "$KEY_FILE" || echo "   could not read $KEY_FILE"
+        echo ;;
+      *)
+        echo "   Skipped. Without it, this blob opens on no other server. Show it later with:"
+        echo "   sudo base64 -w0 $KEY_FILE; echo" ;;
+    esac
+  fi
+  echo
+  echo "2) Credstore blob (base64) -- changes with every commit"
+  echo "   checksum, only for checking (do not save this instead of the blob):"
+  echo "   $(checksum_of "$sb_blob")"
+  echo "   SAVE THIS LINE, the Credstore blob of $sb_app:"
+  base64 -w0 "$sb_blob" || echo "   could not read $sb_blob"
+  echo
+  echo
+  if [ "$sb_kind" = host ]; then
+    echo "3) Machine ID -- SAVE THIS LINE, a restored key is accepted only with it:"
+    if [ -r "$MID_FILE" ]; then cat "$MID_FILE"; else echo "   $MID_FILE cannot be read."; fi
+  else
+    echo "3) Machine ID -- not needed: this blob opens on this server only."
+  fi
+  echo
+  echo "4) To change the values later:"
+  echo "   sudo ${sb_app}-secrets-open"
+  echo "   (then run the editor command it prints)"
+  echo "   sudo ${sb_app}-secrets-commit"
+  echo
+  echo "5) Check what you saved: run this line, paste ONE saved value, press Enter."
+  echo "   It says which value it is, or NO MATCH."
+  cat <<'CHECK_EOF'
+sudo bash -c 'read -ers -p "Paste ONE saved value, then Enter: " V; echo; S=$(printf %s "$V" | base64 -d 2>/dev/null | sha256sum); unset V; for f in /var/lib/systemd/credential.secret /etc/credstore.encrypted/*-env; do [ -r "$f" ] && [ "$(sha256sum < "$f")" = "$S" ] || continue; case $f in *.secret) echo "MATCH: your Secret Encrypting Key";; *) a=${f##*/}; echo "MATCH: the Credstore blob of ${a%-env}";; esac; exit; done; echo "NO MATCH: save it again"'
+CHECK_EOF
+  echo
+  echo "To restore on a new server (app $sb_app, user $sb_user), Section 8 of:"
+  echo "   $RESTORE_URL"
+  echo "=========================================================================="
+  printf 'Have you saved them in your password manager? [y/N] '
+  read -r sb_saved || sb_saved=n
+  case $sb_saved in
+    [yY]*) echo "Good." ;;
+    *) echo "Save them now, before you clear the screen: the blob changes with your" >&2
+       echo "next commit." >&2 ;;
+  esac
+  echo "Then clear the screen and the scrollback (not every terminal honors this):"
+  printf "  printf '"
+  printf '\\033[H\\033[2J\\033[3J'
+  echo "'"
+}
+# --- save block end ---
+save_block "/etc/credstore.encrypted/${APP}-env" "$APP" "$APP_USER"
 
 # --- Self-delete, unless this is a kept git checkout (Section 7.4) ---
 if git -C "$(dirname "$SELF")" rev-parse --is-inside-work-tree >/dev/null 2>&1; then

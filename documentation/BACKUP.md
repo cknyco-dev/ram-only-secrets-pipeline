@@ -41,7 +41,9 @@ any of it, so treat it as a checklist to follow by hand every time:
 |---|---|---|
 | Each individual secret value | The moment it's first generated or obtained — **before** it's ever typed into the plaintext bundle in Section 5.2 or 5.3 | One password-manager entry per secret |
 | A secret value, after it changes | Immediately after the Section 5.3 commit that changed it | Update that same entry, don't leave the old value sitting there |
-| The base64 encrypted blob | Right after Section 5.2 step 7 (initial setup), and after **every** Section 5.3 commit | One note, dated, replacing the previous one — see Section 7.3 |
+| Credstore blob (base64), the encrypted bundle | Right after setup, and after **every** Section 5.3 commit | One note, dated, replacing the previous one — see Section 7.3 |
+| Secret Encrypting Key and machine ID | Once, right after setup (the installer's last screen) | Same entry as the blob — see Section 7.5 |
+| The two commands to change values (`sudo YOUR_APP-secrets-open`, then `sudo YOUR_APP-secrets-commit`) | Once | A line in that entry, so you have them when you need them |
 | Confirming a blob save is correct | Immediately after every blob save, using Section 6's checksum comparison | Not stored — this is a check you run, not an entry you keep |
 
 Two failure modes this table exists to prevent: forgetting to save a secret
@@ -56,15 +58,12 @@ actually need it).
 runs (Section 5.3) — copy it immediately, verify it per Section 6, and
 overwrite the old dated note (e.g. "Credstore blob (base64) — Latest Blob
 (2026-09-19)"). Be precise about what this backup actually protects
-against: it is ciphertext, safe to store anywhere, but **it is only
-decryptable on the exact host that created it** (`systemd-creds`'s key is
-host-bound) — unless you've deliberately chosen otherwise per Section 7.5.
-By default, it does **not** help rebuild on a different machine — a fresh
-host has a different key and the blob is permanently unreadable there. Its
-real value, by default, is recovering *this* host after e.g. accidental
-deletion of `/etc/credstore.encrypted/` with the OS otherwise intact —
-restoring the saved blob directly is much faster than re-deriving it from
-every individual secret value.
+against: it is ciphertext, and **on its own it opens only on the host that
+created it** (`systemd-creds`'s key is host-bound). With the Secret
+Encrypting Key and the machine ID of Section 7.5 it also opens on a new
+server. On its own, its value is recovering *this* host after e.g.
+accidental deletion of `/etc/credstore.encrypted/` with the OS otherwise
+intact.
 
 ### 7.4 What's safe to version-control instead
 
@@ -76,58 +75,47 @@ repo is public — plain text, no secret content:
 3. `ram-only-secrets-install.sh` (Section 5.0)
 4. This document
 
-**A genuinely public, cloneable repo is the actual goal here** — *provided*
-you have not also backed up the host key per Section 7.5 below. Put items
-1–4 in one, and a stranger — running whatever needs a `.env` file — has
-everything required to reproduce this on their own server: the installer
-that does it in one command, the unit file and scripts it generates (kept
-here too, so nobody has to trust the installer blindly), and the exact
-manual sequence in Section 5.1/5.2 if they'd rather not run a script at
-all. The only things that stay out of that repo, ever, are the actual
-secret values and the base64 blob backups — both belong in each operator's
-own password manager (Section 7.1), never in git. That last sentence has
-one exception, read next.
+Put items 1–4 in a repository, public if you like, and anyone can reproduce
+this on their own server: the installer that does it in one command, the
+unit file and scripts it generates (kept there too, so nobody has to trust
+the installer blindly), and the manual sequence of Sections 5.1 and 5.2.
 
-### 7.5 Optional: backing up the host key itself, for faster disaster recovery
+**Never put any of these into a repository:** the secret values, the Credstore
+blob, the Secret Encrypting Key. Key and blob together decrypt every secret
+(Section 7.5), and a repository keeps every version it ever had. They belong in
+your password manager (Section 7.1).
 
-Step 7b in Section 5.2 backs up `/var/lib/systemd/credential.secret` — the
-host's own local key material that `systemd-creds` derives its encryption
-from when no TPM is in use (which is the mode this whole document assumes
-throughout). Unlike the blob, this file is created once and does not change
-on its own, so it's a true one-time backup, not something you re-save after
-every commit.
+### 7.5 The Secret Encrypting Key: saving it, or not
 
-**What this actually buys you.** The default disaster-recovery path in
-Section 8 assumes a fresh host generates a *new*, different key, so the old
-blob is permanently unreadable there and every secret value has to be
-re-typed from the password manager by hand. If you restore this key file
-onto the new host *before* running `systemd-creds` for the first time —
-overwriting whatever the fresh install auto-generated — the new host now
-shares the old host's exact key. Restore the blob on top of that and it
-decrypts immediately: no re-typing every individual secret, just two files
-restored. (This document has not independently verified that the "host"
-key mode is unaffected by anything else machine-specific, e.g. the
-machine's own ID — the mechanism described here is the mode's intended
-design, not something tested end-to-end in this session. If you rely on
-this for real disaster recovery, prove it once, deliberately: restore both
-files to a genuinely separate test VM and confirm decryption succeeds,
-before you need it for real.)
+The **Secret Encrypting Key** is `/var/lib/systemd/credential.secret`, the
+host's own key that `systemd-creds` encrypts with. There is one per server,
+the same for every app on it, and it does not change on its own. The
+installer's last screen offers to show it, and step 7b of Section 5.2 prints
+it by hand. Save it, or decide not to.
 
-**What this costs you — read this before running step 7b.** The whole
-reason Section 7.4 could say the encrypted blob is safe in a *public* repo
-is that the blob alone is useless without a key that never leaves the host.
-The moment you also back up that key — to a password manager, which is a
-different security boundary than the host itself — that guarantee is gone.
-A public repo containing the blob, combined with a password-manager
-compromise that reaches this key backup, is now sufficient to decrypt
-everything. This isn't a small caveat: it changes the blob from "safe
-anywhere" to "exactly as sensitive as the key itself," permanently, for as
-long as the key backup exists.
+**What it is good for.** With the key, the Credstore blob and the server's
+machine ID you open every secret on a new server, without typing the values in
+again (Section 8.2). Without them, a lost server means typing every value from
+your password manager again (Section 8.1).
 
-**So, concretely:** if you do step 7b, stop keeping the blob in a public
-(or even shared-private) repo — move it to the same password manager entry
-as the key, or somewhere with equivalent protection. If you'd rather keep
-the blob's "safe even if public" property, skip step 7b entirely and accept
-that disaster recovery on a new host means retyping secret values from
-Section 7.1's password manager, per Section 8's default path. Pick one;
-don't do both halfheartedly.
+**What it costs.** Key and blob together decrypt every secret, so your
+password manager now holds something as sensitive as all the values. Keep them
+there, never in a repository. If you would rather keep nothing that decrypts,
+skip it (`s` on the installer's screen) and rely on the plain values.
+
+**The machine ID belongs to it.** `systemd` ties the key to the machine: on a
+server with another `/etc/machine-id` it refuses the restored key and deletes
+it. Measured on 17 December 2026 with systemd 255 (Ubuntu 24.04), 257 (Debian
+13) and 259 (Ubuntu 26.04): key and blob alone did not decrypt on a second
+system, and `credential.secret` was gone afterwards; with the first system's
+machine ID written to `/etc/machine-id` they did. The key file must also be
+mode `0400`, or `systemd-creds` refuses it. The restore steps are in Section
+8.2; they were run on all three with `systemd-creds decrypt`, not through a boot
+of the restored server.
+
+**A server with a TPM2 chip is different.** `systemd-creds` then locks the blob
+to the chip as well (`--with-key=auto`, its default, see
+[`systemd-creds(1)`](https://www.freedesktop.org/software/systemd/man/latest/systemd-creds.html)),
+and nothing you save opens it on another server. The installer reads the key
+type from the blob, says so, and shows no key. There, keep your plain values:
+that is your only way back after losing the server.

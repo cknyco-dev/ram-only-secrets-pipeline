@@ -39,8 +39,8 @@ itself.** Three things this fast path adds beyond the bare mechanics of
   nowhere safe to back it up is the one ordering mistake worth actually
   preventing, not just warning about afterward.
 - **Confirmation prompts, not just printed reminders**, right after the
-  values you typed into `nano` and right after the first blob backup is
-  printed — matching the same confirmation already built into
+  values you typed into `nano` and after the last screen, which shows what to
+  save — matching the same confirmation already built into
   `YOUR_APP-secrets-commit` (Section 4.4). These warn rather than block,
   since the setup is already working either way by that point; they exist
   so the reminder can't be scrolled past unread.
@@ -53,6 +53,61 @@ itself.** Three things this fast path adds beyond the bare mechanics of
   standard location (`/root/ram-only-secrets-install.sh`) for a copy that
   didn't get cleaned up, e.g. because the process was killed before
   reaching that last line.
+
+**What to save at the end.** The installer's last screen looks like this (made-up
+values; the lines of base64 are yours to copy, and `myapp` is your app's name):
+
+<!-- final-screen: begin -->
+```text
+================== Save these in your password manager ==================
+With these you can open this app's secrets again, on this server or on
+another one. The Secret Encrypting Key and the Credstore blob together
+decrypt every secret: keep them in your password manager, never in a
+repository.
+Your plain KEY=value lines always work, on any server: keep them too.
+
+1) Secret Encrypting Key -- one per server, the same for every app on it,
+   never changes by itself
+   Show the key? It stays in the scrollback. Type y and Enter (anything else skips): y
+   checksum, only for checking (do not save this instead of the key):
+   5cfe9536294d4fe92f5a6a138772f6274aeaa5fbed5571d9b7418e43646158d1
+   SAVE THIS LINE, the Secret Encrypting Key:
+TUFERS1VUC1LRVktbm90LWEtcmVhbC1ob3N0LXNlY3JldA==
+
+2) Credstore blob (base64) -- changes with every commit
+   checksum, only for checking (do not save this instead of the blob):
+   c2b01cb2012ce705214230565759952f6b05e369b8c5ff2b8bbc4d0fef6742d7
+   SAVE THIS LINE, the Credstore blob of myapp:
+V2h4cWh0K2RRSmF4MWFaZUNHTHhtbTFoWkdVdGRYQWdZMmx3YUdWeWRHVjRkQT09
+
+3) Machine ID -- SAVE THIS LINE, a restored key is accepted only with it:
+0123456789abcdef0123456789abcdef
+
+4) To change the values later:
+   sudo myapp-secrets-open
+   (then run the editor command it prints)
+   sudo myapp-secrets-commit
+
+5) Check what you saved: run this line, paste ONE saved value, press Enter.
+   It says which value it is, or NO MATCH.
+sudo bash -c 'read -ers -p "Paste ONE saved value, then Enter: " V; echo; S=$(printf %s "$V" | base64 -d 2>/dev/null | sha256sum); unset V; for f in /var/lib/systemd/credential.secret /etc/credstore.encrypted/*-env; do [ -r "$f" ] && [ "$(sha256sum < "$f")" = "$S" ] || continue; case $f in *.secret) echo "MATCH: your Secret Encrypting Key";; *) a=${f##*/}; echo "MATCH: the Credstore blob of ${a%-env}";; esac; exit; done; echo "NO MATCH: save it again"'
+
+To restore on a new server (app myapp, user myuser), Section 8 of:
+   https://github.com/cknyco-dev/ram-only-secrets-pipeline/blob/main/documentation/DISASTER-RECOVERY.md
+==========================================================================
+Have you saved them in your password manager? [y/N] y
+Good.
+Then clear the screen and the scrollback (not every terminal honors this):
+  printf '\033[H\033[2J\033[3J'
+```
+<!-- final-screen: end -->
+
+Type `y` to see the Secret Encrypting Key (it then stands in your
+terminal's scrollback); anything else skips it, and it is never shown when the
+output goes into a pipe or a file. Check what you saved with the line under 5)
+(Section 6). Save all of it in your
+password manager (Section 7.2), then clear the screen and the scrollback with
+the line it prints.
 
 ### 5.1 Prerequisites
 
@@ -106,11 +161,10 @@ uname -r
 systemctl --version | head -1
 which systemd-creds && systemd-creds --version
 
-# Optional, but worth knowing either way: is there a TPM you could bind
-# encryption to instead of (or alongside) the host-only key? Not required
-# for this pipeline -- host-key-only is what's used throughout -- but a
-# real hardware-backed option if you want it later.
-systemd-creds has-tpm2 || echo "no TPM2 -- host-only key will be used, which is what this pipeline assumes throughout"
+# Worth knowing: is there a TPM2 chip? This pipeline lets systemd-creds choose
+# the key ("auto"): with a TPM2 chip the blob is locked to the chip as well and
+# opens on no other server (Section 7.5). Without one, the host key is used.
+systemd-creds has-tpm2 || echo "no TPM2 -- the host key will be used"
 
 # The plain coreutils this pipeline relies on (GNU or Ubuntu 26.04's
 # uutils), plus getent (from glibc, package libc-bin) and nano -- present
@@ -228,18 +282,22 @@ grep -c '=' /run/YOUR_APP-secrets/.env
 # "... is a ramfs." A warning means it stayed a plain directory;
 # journalctl -u YOUR_APP-secrets.service says why.
 
-# 7. Take the FIRST backup now, the same way every later commit prints one.
+# 7. Save what you need to get at these secrets again (Section 7.5 explains
+#    each one and what it is good for). Take the first backup now, the same
+#    way every later commit prints the blob. First the blob:
 sha256sum /etc/credstore.encrypted/YOUR_APP-env
 base64 -w0 /etc/credstore.encrypted/YOUR_APP-env; echo
 # Copy that base64 line into your password manager now, dated today.
 # Then verify it per Section 6 before moving on.
 
-# 7b. OPTIONAL -- read Section 7.5 before running this. Backs up the host's
-#     own encryption key. Saved once here, never changes afterward -- but
-#     it changes what's safe to do with the blob from step 7 onward. Do
-#     not run this line until you've read why.
+# 7b. The Secret Encrypting Key and this server's machine ID. Together with
+#     the blob they open every secret on another server (on a server with a
+#     TPM2 chip they do not: Section 7.5). Saved once; they do not change.
+#     Keep them in the password manager, never in a repository. You may skip
+#     this; then a lost server means typing the values in again (Section 8.1).
 sha256sum /var/lib/systemd/credential.secret
 sudo base64 -w0 /var/lib/systemd/credential.secret; echo
+cat /etc/machine-id
 
 # --- as YOUR_APP_USER, or via the app's own deploy step ---
 
@@ -323,12 +381,14 @@ commit. The commit rewrites the running `.env` from the new blob, and the
 check reports once that both match again.
 
 `YOUR_APP-secrets-commit`'s own output ends with the fresh checksum and the
-fresh base64 blob — that output *is* the next step: copy it into your
+fresh Credstore blob (base64) — that output *is* the next step: copy it into your
 password manager immediately (Section 7). The blob changes on every commit,
 since it's a brand-new ciphertext of whatever the edit file contained — the
 old backed-up blob is now stale the moment you commit, which is why the
 script prints a new one every single time rather than leaving that as a
-separate step you have to remember.
+separate step you have to remember. The commit does not print the Secret
+Encrypting Key again: it does not change, and the less often it stands in a
+terminal, the better.
 
 After the commit, the script runs the hooks in
 `/etc/ram-only-secrets/commit.d/` (Section 4.4): your own steps, such as
