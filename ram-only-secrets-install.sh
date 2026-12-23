@@ -10,7 +10,11 @@
 # secret values. It opens nano for exactly that one step and nothing else.
 #
 # Usage:
+#   sudo ./ram-only-secrets-install.sh
+#       the guide: a new installation, Telegram reports for an existing one,
+#       or recovery from saved values on a new server
 #   sudo ./ram-only-secrets-install.sh APP_NAME APP_USER [UID]
+#       one new installation, without the questions
 #
 #   APP_NAME  -- short identifier, e.g. "myapp" (becomes YOUR_APP throughout)
 #   APP_USER  -- the unprivileged user that reads the RAM copy (must already exist)
@@ -52,15 +56,19 @@ case "$0" in
   *)  SELF="$(pwd)/$0" ;;
 esac
 
+# The boot unit of an app removes a copy of this script at /root (a backstop, see
+# below). When the guide installs a second app, the guard is cut out of this text.
+SELF_TEXT=$(cat "$SELF")
+
 echo "== Before anything else =="
-printf 'Have you already chosen a password manager for this pipeline (Section 7.1)? [y/N] '
+printf 'Have you already chosen a password manager (for example Bitwarden or 1Password)? [y/N] '
 read -r PM_CHOSEN
 case "$PM_CHOSEN" in
   [yY]*) ;;
   *)
     echo
-    echo "Choose one first -- see Section 7.1 for real options (Bitwarden," >&2
-    echo "1Password, KeePassXC, pass). What you save there is not an extra" >&2
+    echo "Choose one first (Bitwarden, 1Password, KeePassXC or pass, for" >&2
+    echo "example). What you save there is not an extra" >&2
     echo "copy of the backup -- it IS the backup. If this host is ever lost" >&2
     echo "and nothing was saved to a password manager, the secrets are gone" >&2
     echo "permanently, with no other recovery path. Nothing has been changed yet." >&2
@@ -68,9 +76,7 @@ case "$PM_CHOSEN" in
     ;;
 esac
 
-APP="${1:?Usage: $0 APP_NAME APP_USER [UID]}"
-APP_USER="${2:?Usage: $0 APP_NAME APP_USER [UID]}"
-
+name_check() {
 # --- name check begin ---
 # APP and APP_USER are copied verbatim into generated scripts, a systemd
 # unit (where % starts a specifier) and paths, so only characters that need
@@ -98,13 +104,22 @@ if [ -n "${3:-}" ]; then
   esac
 fi
 # --- name check end ---
+}
 
-APP_UID="${3:-$(id -u "$APP_USER" 2>/dev/null || true)}"
+GUIDE=1 NOTIFY_NAME='' SB_RECOVERED='' FINAL='' RT_STOPPED=0
+if [ $# -gt 0 ]; then
+  GUIDE=0
+  APP="${1:?Usage: $0 [APP_NAME APP_USER [UID]]}"
+  APP_USER="${2:?Usage: $0 [APP_NAME APP_USER [UID]]}"
+  name_check "$APP" "$APP_USER" "${3:-}"
 
-if [ -z "$APP_UID" ]; then
-  echo "Could not determine a UID for '$APP_USER' -- does that user exist yet?" >&2
-  echo "Create it first, or pass the UID explicitly as the 3rd argument." >&2
-  exit 1
+  APP_UID="${3:-$(id -u "$APP_USER" 2>/dev/null || true)}"
+
+  if [ -z "$APP_UID" ]; then
+    echo "Could not determine a UID for '$APP_USER' -- does that user exist yet?" >&2
+    echo "Create it first, or pass the UID explicitly as the 3rd argument." >&2
+    exit 1
+  fi
 fi
 
 # --- ros-lib begin ---
@@ -703,8 +718,11 @@ ros_main() {
   esac
 }
 # --- ros-lib end ---
+# The guide says in one line what is running; warnings and errors stay.
+if [ "$GUIDE" -eq 1 ]; then ros_info() { :; }; fi
+made() { [ "$GUIDE" -eq 1 ] || echo "$@"; }
 
-echo "== Section 5.1: checking prerequisites =="
+[ "$GUIDE" -eq 1 ] || echo "== Checking this server =="
 
 # Swap is accepted only when it cannot put anything on persistent disk.
 # tmpfs (where the RAM-only .env file will live, Section 3) is swappable
@@ -752,7 +770,7 @@ if ! command -v systemd-creds >/dev/null 2>&1; then
   FAIL=1
 fi
 
-for tool in shred base64 od cut tr cat sha256sum install stat readlink timeout getent nano systemctl; do
+for tool in shred base64 od cut tr cat sha256sum install stat readlink timeout getent systemctl awk dd; do
   if ! command -v "$tool" >/dev/null 2>&1; then
     echo "MISSING: $tool" >&2
     FAIL=1
@@ -767,8 +785,10 @@ fi
 # Home directory from the passwd database; no eval of the argument. Resolved
 # only now, after the loop above has confirmed getent exists; nothing uses it
 # before the unit file is written.
+app_account() {
 APP_HOME="$(getent passwd "$APP_USER" | cut -d: -f6)"
-if [ -z "$APP_HOME" ] || [ ! -d "$APP_HOME" ]; then
+# /nonexistent says "no home, on purpose" (the notifier's own account has it).
+if [ -z "$APP_HOME" ] || { [ ! -d "$APP_HOME" ] && [ "$APP_HOME" != /nonexistent ]; }; then
   echo "Warning: resolved home directory '$APP_HOME' for '$APP_USER' does not exist." >&2
   echo "The boot-time history-cleanup line will simply skip files under it -- harmless, but check APP_USER is right." >&2
   # No passwd entry yet (UID given as 3rd argument): never let the cleanup
@@ -813,23 +833,37 @@ if getent group "$APP_USER" >/dev/null; then
   fi
 fi
 # --- group check end ---
+}
+if [ "$GUIDE" -eq 0 ]; then app_account; fi
 
-echo "Prerequisites OK:"
-systemctl --version | head -1
-if systemd-creds has-tpm2 >/dev/null 2>&1; then
-  echo "TPM2 present (not used by this pipeline -- host-key mode only, throughout)"
+# the guide says it in one line; a failed check above keeps its full text
+if [ "$GUIDE" -eq 1 ]; then
+  echo "This server is ready."
 else
-  echo "No TPM2 -- host-only key will be used, which is what this pipeline assumes throughout"
+  echo "Prerequisites OK:"
+  systemctl --version | head -1
+  if systemd-creds has-tpm2 >/dev/null 2>&1; then
+    echo "This server has a security chip (TPM2). It is not used here: your secrets are"
+    echo "encrypted with this server's own key file."
+  else
+    echo "This server has no security chip (TPM2). That is fine: the secrets are"
+    echo "encrypted with this server's own key file."
+  fi
 fi
 
-echo
-echo "== Section 5.2: one-time setup =="
-
+# The one-time setup of one app, in the parts the guide needs separately. They
+# read APP, APP_USER, APP_UID and APP_HOME.
+install_files() {
+ros_src=$SELF
+if [ ! -f "$ros_src" ]; then
+  ros_src=/run/ros-installer-src
+  printf '%s\n' "$SELF_TEXT" > "$ros_src"
+fi
 # --- 0. Shared swap guard (Section 4.5) ---
 # The ros-lib block above, copied out of this very file, so the boot unit
 # and both helper scripts run the exact rules this installer just checked.
 GUARD="/usr/local/sbin/${APP}-secrets-guard"
-ros_render_guard "${APP}-secrets-guard" "$SELF" > "$GUARD"
+ros_render_guard "${APP}-secrets-guard" "$ros_src" > "$GUARD"
 if ! grep -q '^ros_main()' "$GUARD" || ! sh -n "$GUARD"; then
   rm -f "$GUARD"
   echo "Could not copy the swap guard out of $SELF -- run this installer from" >&2
@@ -837,7 +871,17 @@ if ! grep -q '^ros_main()' "$GUARD" || ! sh -n "$GUARD"; then
   exit 1
 fi
 chmod 750 "$GUARD"
-echo "Installed $GUARD"
+made "Installed $GUARD"
+MENU="/usr/local/sbin/${APP}-secrets-menu"
+{
+  printf '#!/bin/sh\n# Written by ram-only-secrets-install.sh: the dialog of sudo %s-secrets-open.\nset -eu\nAPP=%s\n' "$APP" "$APP"
+  sed -n '/^# --- values lib begin ---$/,/^# --- values lib end ---$/p' "$ros_src"
+  sed -n '/^# --- menu lib begin ---$/,/^# --- menu lib end ---$/p' "$ros_src"
+  printf 'menu_main\n'
+} > "$MENU"
+chmod 750 "$MENU"
+made "Installed $MENU"
+if [ "$ros_src" != "$SELF" ]; then rm -f "$ros_src"; fi
 
 # --- 1. Helper scripts ---
 cat > "/usr/local/sbin/${APP}-secrets-open" <<SCRIPT_EOF
@@ -877,7 +921,12 @@ if [ -e /proc/\$\$/coredump_filter ]; then echo 0 > /proc/\$\$/coredump_filter; 
 # Hard requirement, not a tunable -- the shared swap guard refuses any swap
 # that could put secrets on disk (documentation/COMPONENTS.md Section 4.5,
 # documentation/ABOUT.md Section 2). No override flag.
-/usr/local/sbin/${APP}-secrets-guard check || exit 1
+# On a terminal only a failed check is said.
+if [ -t 0 ] && [ -t 1 ]; then
+  /usr/local/sbin/${APP}-secrets-guard check >/dev/null || exit 1
+else
+  /usr/local/sbin/${APP}-secrets-guard check || exit 1
+fi
 
 # Earlier versions kept the edit copy in /dev/shm, which systemd mounts
 # without noswap. Don't start a new edit while an old one sits there.
@@ -886,6 +935,12 @@ if [ -e "\$OLD_EDIT_FILE" ]; then
   echo "on swappable /dev/shm. Copy what you still need from it, then remove it:" >&2
   echo "  shred -u \$OLD_EDIT_FILE" >&2
   exit 1
+fi
+
+# On a terminal: the dialog, no editor needed. Without one: as before. The
+# dialog inherits this process's core dump setting.
+if [ -t 0 ] && [ -t 1 ] && [ -x /usr/local/sbin/${APP}-secrets-menu ]; then
+  exec /usr/local/sbin/${APP}-secrets-menu
 fi
 
 if [ -f "\$EDIT_FILE" ]; then
@@ -1026,7 +1081,12 @@ run_hooks() {
     HOOKS_RAN=\$((HOOKS_RAN + 1))
     # SIGTERM after 60 seconds, SIGKILL 10 seconds later: a hook that
     # ignores SIGTERM must not hold up the hooks after it.
-    timeout -k 10 60 "\$h" "\$@" </dev/null || { say "hook \$h failed (exit \$?)"; HOOKS_FAILED=\$((HOOKS_FAILED + 1)); }
+    if timeout -k 10 60 "\$h" "\$@" </dev/null; then
+      if [ -n "\${ROS_HOOKS_OUT:-}" ]; then printf '%s\n' "\$h" >> "\$ROS_HOOKS_OUT"; fi
+    else
+      say "hook \$h failed (exit \$?)"
+      HOOKS_FAILED=\$((HOOKS_FAILED + 1))
+    fi
   done
 }
 
@@ -1093,6 +1153,9 @@ if [ -e "\$INSTALLER" ] && ! git -C "\$(dirname "\$INSTALLER")" rev-parse --is-i
   rm -f "\$INSTALLER"
 fi
 
+# Called from the dialog, which says what happened itself.
+if [ -n "\${ROS_FROM_OPEN:-}" ]; then exit 0; fi
+
 echo
 echo "Committed. Blob re-encrypted and the RAM copy has been refreshed."
 if [ "\$HOOKS_RAN" -gt 0 ]; then
@@ -1138,7 +1201,7 @@ esac
 SCRIPT_EOF
 
 chmod 750 "/usr/local/sbin/${APP}-secrets-open" "/usr/local/sbin/${APP}-secrets-commit"
-echo "Installed /usr/local/sbin/${APP}-secrets-open and /usr/local/sbin/${APP}-secrets-commit"
+made "Installed /usr/local/sbin/${APP}-secrets-open and /usr/local/sbin/${APP}-secrets-commit"
 
 # --- 2. systemd unit ---
 cat > "/etc/systemd/system/${APP}-secrets.service" <<UNIT_EOF
@@ -1189,7 +1252,7 @@ ExecStartPost=/bin/sh -c 'i=/root/ram-only-secrets-install.sh; if [ -e "\$\$i" ]
 [Install]
 WantedBy=multi-user.target
 UNIT_EOF
-echo "Installed /etc/systemd/system/${APP}-secrets.service"
+made "Installed /etc/systemd/system/${APP}-secrets.service"
 
 # --- 2b. Drift check (Section 4.6) ---
 cat > "/usr/local/sbin/${APP}-secrets-drift" <<SCRIPT_EOF
@@ -1312,7 +1375,7 @@ fi
 SUM=\$( { extra; echo "gone:"; gone; echo "missing: \$MISSING"; } | sha256sum | cut -d' ' -f1)
 if [ "\$SUM" = "\$LAST" ]; then exit 0; fi
 printf '%s\n' "\$SUM" > "\$STATE"
-say "drift: only in the running .env: \${ADDED:--}; different value there: \${CHANGED:--}; missing there: \${MISSING:--}"
+say "changed: only in the running .env: \${ADDED:--}; different value there: \${CHANGED:--}; missing there: \${MISSING:--}"
 run_hooks drift "\$APP" "\$ADDED" "\$CHANGED" "\$MISSING"
 SCRIPT_EOF
 chmod 750 "/usr/local/sbin/${APP}-secrets-drift"
@@ -1363,10 +1426,11 @@ UNIT_EOF
 
 # Shared by every instance; hooks are root's own (Section 4.6).
 install -d -m 0755 /etc/ram-only-secrets/drift.d /etc/ram-only-secrets/commit.d
-echo "Installed /usr/local/sbin/${APP}-secrets-drift and its .service, .path and .timer"
+made "Installed /usr/local/sbin/${APP}-secrets-drift and its .service, .path and .timer"
 
 # --- 3. credstore directory ---
 install -d -m 0755 /etc/credstore.encrypted
+}
 
 # --- 4. First-ever encrypt: the one genuinely interactive step ---
 # The plaintext goes into its own noswap tmpfs, like the .env
@@ -1374,6 +1438,15 @@ install -d -m 0755 /etc/credstore.encrypted
 # without noswap. From here on this shell and everything it starts (nano,
 # systemd-creds) keep their memory out of core dumps; the generated
 # ${APP}-secrets-open explains why ulimit -c 0 is not enough.
+# systemd says on most servers that the key file is not on an encrypted disk.
+# That is expected here; every other message of systemd-creds still shows.
+creds_encrypt() { # NAME IN OUT
+  if ce_err=$(systemd-creds encrypt --name="$1" "$2" "$3" 2>&1); then ce_rc=0; else ce_rc=$?; fi
+  [ -z "$ce_err" ] || printf '%s\n' "$ce_err" | grep -v 'is not located on encrypted media, using anyway' >&2 || true
+  return "$ce_rc"
+}
+
+first_encrypt() {
 EDIT_DIR="/run/${APP}-secrets-edit"
 EDIT_FILE="$EDIT_DIR/env.edit"
 if [ -e "/proc/$$/coredump_filter" ]; then echo 0 > "/proc/$$/coredump_filter"; fi
@@ -1383,65 +1456,274 @@ if ! ros_mount_secrets_dir "$EDIT_DIR"; then
 fi
 install -d -m 0700 "$EDIT_DIR"
 trap 'if [ -e "$EDIT_FILE" ]; then echo "The plaintext is still at $EDIT_FILE -- remove it: shred -u $EDIT_FILE" >&2; fi' EXIT
+# Ctrl-C takes the plaintext with it.
+trap drop_edit INT TERM HUP
 
 echo
-echo "Opening an editor for your REAL secret values now (KEY=value, one per line)."
-echo "Save and exit when done -- in nano, that's Ctrl+O then Enter, then Ctrl+X."
-: > "$EDIT_FILE"
-chmod 600 "$EDIT_FILE"
-nano "$EDIT_FILE"
+echo "Type your secrets one by one. A value is not shown while you type or paste it."
+(umask 077; : > "$EDIT_FILE")
+while :; do
+  if add_secret "Name of your first secret (for example API_KEY): "; then break; fi
+  if [ -z "$as_name" ] && ! [ -t 0 ]; then exit 1; fi
+  echo "At least one secret is needed (Ctrl+C stops)."
+done
+while :; do
+  printf 'Another one? [y/N] '
+  read -r ed_more || ed_more=
+  case $ed_more in y | Y | yes) add_secret "Name: " || true ;; *) break ;; esac
+done
 
-if [ ! -s "$EDIT_FILE" ]; then
-  echo "Nothing was saved -- aborting before encrypting an empty bundle." >&2
-  shred -u "$EDIT_FILE"
-  umount "$EDIT_DIR" 2>/dev/null || true
-  rmdir "$EDIT_DIR" 2>/dev/null || true
-  exit 1
-fi
-
-printf 'Have you saved each individual secret value you just typed into your password manager (Section 7.1/7.2)? [y/N] '
+printf 'Have you saved each value you just typed in your password manager? [y/N] '
 read -r VALUES_SAVED
 case "$VALUES_SAVED" in
   [yY]*) ;;
   *) echo "Not blocking on this -- but these values always work when this server" >&2
-     echo "is lost, with or without anything else (Section 8.1). Save them now." >&2 ;;
+     echo "is lost, with or without anything else. Save them now." >&2 ;;
 esac
 
 # umask 077: the blob gets the same mode here as after -secrets-commit.
-(umask 077; systemd-creds encrypt --name="${APP}-env" "$EDIT_FILE" "/etc/credstore.encrypted/${APP}-env")
+(umask 077; creds_encrypt "${APP}-env" "$EDIT_FILE" "/etc/credstore.encrypted/${APP}-env")
 shred -u "$EDIT_FILE"
 umount "$EDIT_DIR" 2>/dev/null || true
 rmdir "$EDIT_DIR" 2>/dev/null || true
-trap - EXIT
+trap - EXIT INT TERM HUP
+}
+drop_edit() {
+  trap '' INT TERM HUP
+  if [ "${GUIDE:-0}" -eq 1 ]; then exec >&3 2>&3; fi
+  for f in "$EDIT_FILE" "$EDIT_FILE.new"; do [ ! -e "$f" ] || shred -u "$f" || true; done
+  umount "$EDIT_DIR" 2>/dev/null || true
+  rmdir "$EDIT_DIR" 2>/dev/null || true
+  echo
+  echo "Stopped. The plaintext is removed from RAM; no bundle was written."
+  exit 130
+}
+
+# The same for values the guide has asked for itself: no editor. printf is a
+# shell builtin, so no value is in a command line.
+seal_values() { # KEY=value lines
+EDIT_DIR="/run/${APP}-secrets-edit"
+EDIT_FILE="$EDIT_DIR/env.edit"
+if [ -e "/proc/$$/coredump_filter" ]; then echo 0 > "/proc/$$/coredump_filter"; fi
+if ! ros_mount_secrets_dir "$EDIT_DIR"; then
+  echo "Could not prepare $EDIT_DIR for the plaintext. Nothing was encrypted." >&2
+  exit 1
+fi
+install -d -m 0700 "$EDIT_DIR"
+trap 'if [ -e "$EDIT_FILE" ]; then shred -u "$EDIT_FILE"; fi' EXIT
+trap drop_edit INT TERM HUP
+(umask 077; printf '%s\n' "$@" > "$EDIT_FILE")
+(umask 077; creds_encrypt "${APP}-env" "$EDIT_FILE" "/etc/credstore.encrypted/${APP}-env")
+shred -u "$EDIT_FILE"
+umount "$EDIT_DIR" 2>/dev/null || true
+rmdir "$EDIT_DIR" 2>/dev/null || true
+trap - EXIT INT TERM HUP
+}
 
 # --- 5-6. Enable, start, verify ---
+start_app() {
 systemctl daemon-reload
 systemctl enable --now "${APP}-secrets.service"
 systemctl enable --now "${APP}-secrets-drift.path" "${APP}-secrets-drift.timer"
-systemctl status "${APP}-secrets.service" --no-pager || true
-ls -l "/run/${APP}-secrets/.env"
+if [ "$GUIDE" -eq 1 ] && systemctl is-active --quiet "${APP}-secrets.service"; then
+  echo "Installed and running: ${APP}-secrets.service."
+else
+  systemctl status "${APP}-secrets.service" --no-pager || true
+  ls -l "/run/${APP}-secrets/.env"
+fi
 # Own tmpfs with noswap (Section 4.5)? A warning here means the plain
 # directory; the unit's journal says why: journalctl -u ${APP}-secrets.service
-"$GUARD" status "/run/${APP}-secrets"
+if [ "$GUIDE" -eq 1 ]; then
+  "/usr/local/sbin/${APP}-secrets-guard" status "/run/${APP}-secrets" >/dev/null
+else
+  "/usr/local/sbin/${APP}-secrets-guard" status "/run/${APP}-secrets"
+fi
+if systemctl is-active --quiet "${APP}-secrets-drift.path" && systemctl is-active --quiet "${APP}-secrets-drift.timer"; then
+  [ "$APP" = "$NOTIFY_NAME" ] || echo "The watcher is on: a change to your secrets is noted."
+else
+  echo "WARNING: the watcher is not running: systemctl status ${APP}-secrets-drift.path" >&2
+fi
+}
+
+# The bundle is written before the service starts, so a failure here must still
+# reach the save screen. Not to be called in an "if": set -e would be off.
+try_start() {
+  set +e
+  (set -e; start_app)
+  SA_RC=$?
+  set -e
+  [ "$SA_RC" -eq 0 ] || echo "${APP}-secrets did not start: systemctl status ${APP}-secrets.service
+Your secrets are encrypted. Save what follows, then fix the cause." >&2
+}
 
 # --- 7. Remaining steps, then what to save ---
+remaining_steps() { # APP...
+[ $# -gt 0 ] || return 0
 echo
 echo "== Setup complete. Remaining steps this script does NOT do for you: =="
-echo "  - Symlink your app's own .env file:"
-echo "      ln -s /run/${APP}-secrets/.env /path/to/your/app/.env"
-echo "  - Clear this session's shell history now, same as Section 5.2 step 10:"
+if [ $# -eq 1 ]; then
+  echo "  - Symlink your app's own .env file:"
+else
+  echo "  - Symlink each app's own .env file:"
+fi
+for rs_app in "$@"; do
+  echo "      ln -s /run/${rs_app}-secrets/.env /path/to/your/app/.env"
+done
+echo "  - Clear this session's shell history now:"
 echo "      bash: history -c && history -w"
 echo "      zsh:  history -c && fc -W"
+# the hint only where no hook delivers the reports anywhere yet
+for rs_hook in /etc/ram-only-secrets/drift.d/*; do
+  [ ! -x "$rs_hook" ] || return 0
+done
+echo "  - Changes to your secrets are noted in this server's log only."
+echo "    For Telegram messages as well, run the installer again and choose 2."
+}
 
 # --- save block begin ---
 # What to keep, and what each part is good for. Which key encrypted a blob is in
 # its first 16 bytes once decoded (systemd v259, src/shared/creds-util.h). The
 # "scoped" host IDs belong to per-user credentials, which this installer never
 # makes: such a blob also needs the same user name and UID to open.
+# --- values lib begin ---
+# What is saved, and how it is shown and checked. The save screen uses this, and
+# YOUR_APP-secrets-menu uses these lines too, so both work the same way.
 KEY_FILE=/var/lib/systemd/credential.secret
 MID_FILE=/etc/machine-id
-RESTORE_URL=https://github.com/cknyco-dev/ram-only-secrets-pipeline/blob/main/documentation/DISASTER-RECOVERY.md
+CRED_DIR=/etc/credstore.encrypted
+# The key is shown only to a person at a terminal: never into a pipe or a file.
+on_terminal() { [ -t 0 ] && [ -t 1 ]; }
 
+# Without line mode, a backspace arrives as a character: apply each one.
+no_backspaces() { # LINE -- Ctrl-H counts as one too
+  nb=$(printf '%s' "$1" | tr '\010' '\177') nb_del=$(printf '\177')
+  while case $nb in *"$nb_del"*) true ;; *) false ;; esac; do
+    nb_a=${nb%%"$nb_del"*} nb_b=${nb#*"$nb_del"}
+    nb=${nb_a%?}$nb_b
+  done
+  printf '%s' "$nb"
+}
+# Typed or pasted, not shown, in no command line, and longer than a terminal's
+# line mode takes (the key has 5484 characters), so line mode is off meanwhile.
+# PASTE is exactly what was entered. 1 if more than one line came.
+read_hidden() { # PROMPT
+  rh_rc=0 RH_EOF=0
+  PASTE=$(
+    rh_tty=
+    if rh_tty=$(stty -g 2>/dev/null); then
+      trap 'stty "$rh_tty"' EXIT
+      trap 'exit 130' INT TERM HUP
+      stty -echo -icanon min 1 time 0
+    fi
+    printf '%s' "$1" >&2
+    rh_eof=0
+    IFS= read -r rh_line || { [ -n "$rh_line" ] || rh_eof=1; rh_line=; }
+    rh_rest=
+    if [ -n "$rh_tty" ]; then
+      stty min 0 time 3
+      rh_rest=$(dd bs=4096 2>/dev/null) || rh_rest=
+    fi
+    rh_line=$(no_backspaces "$rh_line")
+    printf '%s' "${rh_line%"$(printf '\r')"}"
+    [ -z "$rh_rest" ] || exit 3
+    [ "$rh_eof" -eq 0 ] || exit 4
+  ) || rh_rc=$?
+  echo
+  # 4: the input ended (not a line left empty): the caller must not ask again
+  if [ "$rh_rc" -eq 4 ]; then RH_EOF=1 rh_rc=0; fi
+  [ "$rh_rc" -eq 0 ]
+}
+# the same for a saved value: blanks a paste brings along are dropped
+paste_line() { # PROMPT
+  read_hidden "$1" || PASTE=
+  PASTE=$(printf '%s' "$PASTE" | tr -d ' \t\r')
+}
+
+# Is PASTE what FILE holds? The machine ID is compared as text, the key and a
+# blob by what their base64 decodes to. printf is a shell builtin.
+matches() { # FILE
+  if [ "$1" = "$MID_FILE" ]; then
+    [ "$PASTE" = "$(cat "$1")" ]
+  else
+    [ "$(printf '%s' "$PASTE" | base64 -d 2>/dev/null | sha256sum)" = "$(sha256sum < "$1")" ]
+  fi
+}
+
+# Which saved value is PASTE? Prints its name, 1 if it is none of this server's.
+value_of() {
+  [ -n "$PASTE" ] || return 1
+  for f in "$MID_FILE" "$KEY_FILE" "$CRED_DIR"/*-env; do
+    { [ -r "$f" ] && matches "$f"; } || continue
+    case $f in
+      "$MID_FILE") echo "the machine ID" ;;
+      "$KEY_FILE") echo "the Secret Encrypting Key" ;;
+      *) va=${f##*/}; echo "the Credstore blob of ${va%-env}" ;;
+    esac
+    return 0
+  done
+  return 1
+}
+
+not_it() {
+  case $PASTE in
+    *[!0-9a-f]*) ;;
+    ????????????????????????????????????????????????????????????????)
+      echo "   Not correct: that is a checksum, not the value."
+      return ;;
+  esac
+  if ni_is=$(value_of); then
+    echo "   Not correct: that is $ni_is."
+  else
+    echo "   Not correct. Save the whole line under SAVE THIS LINE, not a checksum of it."
+  fi
+}
+
+show_key() {
+  echo "   SAVE THIS LINE, the Secret Encrypting Key:"
+  base64 -w0 "$KEY_FILE" || echo "   could not read $KEY_FILE"
+  echo
+}
+
+# paste back what was just shown; 1 if it was not confirmed. With a second
+# argument (the key, the machine ID) an empty line is not a skip: without them no
+# recovery is possible. Only the input ending, Ctrl-C or a closed window stop it.
+confirm() { # FILE [must]
+  on_terminal || return 1
+  cf_ask="   Copy it from your password manager and paste it here (Enter skips): "
+  [ -z "${2:-}" ] || cf_ask="   Copy it from your password manager and paste it here: "
+  while :; do
+    paste_line "$cf_ask"
+    if [ -z "$PASTE" ]; then
+      if [ -n "${2:-}" ] && [ "$RH_EOF" -eq 0 ]; then
+        echo "   Without it no recovery is possible. Paste it to go on, or close the window to stop."
+        continue
+      fi
+      echo "   Not checked."
+      return 1
+    fi
+    if matches "$1"; then PASTE=; echo "   Correct."; return 0; fi
+    not_it
+  done
+}
+
+# A blob that was shown but not pasted back: only its checksum is noted, so the
+# dialog can say so the next time.
+UNSAVED_DIR=/var/lib/ram-only-secrets
+mark_unsaved() { # BLOB
+  install -d -m 0700 "$UNSAVED_DIR"
+  (umask 077; sha256sum < "$1" > "$UNSAVED_MARK")
+}
+# The same for the Secret Encrypting Key: one per server, so one mark. It holds a
+# checksum, never the key. It stays until the key was pasted back correctly.
+KEY_MARK=$UNSAVED_DIR/secret-key.unsaved
+mark_key() {
+  install -d -m 0700 "$UNSAVED_DIR"
+  (umask 077; sha256sum < "$KEY_FILE" > "$KEY_MARK")
+}
+key_unsaved_now() { [ -r "$KEY_MARK" ] && [ "$(cat "$KEY_MARK")" = "$(sha256sum < "$KEY_FILE" 2>/dev/null)" ]; }
+
+# systemd-creds writes the file as base64 text (systemd creds.c verb_encrypt), so
+# decode it before reading those bytes.
 blob_kind() {
   case $(base64 -d "$1" 2> /dev/null | od -An -v -tx1 -N16 | tr -d ' \n') in
     5a1c6a86df9d4096b1d5a65e0862f19a | 55b9ed1d38594d43a8319d2ebb332ac6) echo host ;;
@@ -1453,19 +1735,111 @@ blob_kind() {
   esac
 }
 
-# The key is shown only to a person at a terminal: never into a pipe or a file.
-on_terminal() { [ -t 0 ] && [ -t 1 ]; }
+# --- values lib end ---
+RESTORE_URL=https://github.com/cknyco-dev/ram-only-secrets-pipeline/blob/main/documentation/DISASTER-RECOVERY.md
 
-# The first field of sha256sum's line.
-checksum_of() { sha256sum "$1" | cut -d' ' -f1; }
+# sb_each FUNCTION BLOB APP APP_USER [BLOB APP APP_USER ...]
+sb_each() {
+  se_fn=$1
+  shift
+  while [ $# -ge 3 ]; do
+    "$se_fn" "$1" "$2" "$3"
+    shift 3
+  done
+}
+sb_what() { # APP
+  if [ "$1" = "${NOTIFY_NAME:-}" ]; then echo "your Telegram bot token and chat ID"; else echo "the app's secrets"; fi
+}
+sb_blob_lines() { # BLOB APP APP_USER
+  echo
+  if [ "$sb_count" -gt 1 ]; then echo "   $2 -- $(sb_what "$2")"; fi
+  echo "   SAVE THIS LINE, the Credstore blob of $2:"
+  base64 -w0 "$1" || echo "   could not read $1"
+  echo
+  UNSAVED_MARK=$UNSAVED_DIR/$2.unsaved-blob
+  if confirm "$1"; then rm -f "$UNSAVED_MARK"; else unsaved "the blob of $2"; fi
+}
+sb_command_lines() { # BLOB APP APP_USER
+  # one app's own secrets need no label; anything else says what it is for
+  if [ "$sb_count" -gt 1 ] || [ "$2" = "${NOTIFY_NAME:-}" ]; then echo "   $2 -- $(sb_what "$2"):"; fi
+  echo "   sudo $2-secrets-open"
+}
+sb_who() { sb_apps="$sb_apps${sb_apps:+, }$2 (user $3)"; }
+# noted as not confirmed before the first question; a correct paste takes it away
+sb_mark() {
+  UNSAVED_MARK=$UNSAVED_DIR/$2.unsaved-blob
+  if on_terminal; then mark_unsaved "$1"; fi
+}
+# an app that was here before these: its owner may have saved the key already
+other_bundle() { # the arguments of save_block
+  for f in "$CRED_DIR"/*-env; do
+    [ -e "$f" ] || continue
+    case " $* " in *" $f "*) ;; *) return 0 ;; esac
+  done
+  return 1
+}
+unsaved() { SB_UNSAVED="$SB_UNSAVED${SB_UNSAVED:+, }$1"; }
+sb_key() { # the arguments of save_block
+  if [ "$sb_kind" != host ]; then
+    echo "   nothing to save: a copy would not open this blob anywhere else."
+    return 0
+  fi
+  if [ ! -r "$KEY_FILE" ]; then
+    echo "   $KEY_FILE is not there or cannot be read: nothing to save."
+    return 0
+  fi
+  echo "   Without it, no saved blob opens on a new server: you would have to type every"
+  echo "   value in again."
+  if ! on_terminal; then
+    echo "   Not shown, because this output does not go to a terminal."
+    unsaved "the Secret Encrypting Key"
+    return 0
+  fi
+  if other_bundle "$@"; then
+    echo "   Another app of this server has secrets already, so you may have saved the key."
+    paste_line "   Paste your saved key to check it (Enter shows the key on this screen): "
+    if [ -n "$PASTE" ] && matches "$KEY_FILE"; then
+      PASTE=
+      rm -f "$KEY_MARK"
+      echo "   Correct: your saved key is this server's key. It is not shown."
+      return 0
+    fi
+    [ -z "$PASTE" ] || not_it
+  else
+    echo "   It will be visible on this screen."
+  fi
+  show_key
+  if confirm "$KEY_FILE" must; then rm -f "$KEY_MARK"; else unsaved "the Secret Encrypting Key"; fi
+}
+# the last lines of all, when something was not confirmed
+not_finished() {
+  [ -n "${SB_UNSAVED:-}" ] || return 0
+  echo
+  echo "NOT FINISHED: not confirmed as saved: $SB_UNSAVED."
+  echo "When your password manager is open, run:  sudo ${SB_CHECK}-secrets-open  and choose d."
+}
 
-# save_block BLOB APP APP_USER. Nothing here goes to a file, a log or a command
+# save_block BLOB APP APP_USER [BLOB APP APP_USER ...]. Nothing here goes to a file, a log or a command
 # argument: base64 and sha256sum get file names, and the output goes to this
 # terminal.
 save_block() {
-  sb_blob=$1 sb_app=$2 sb_user=$3
+  sb_blob=$1 sb_app=$2
   sb_kind=$(blob_kind "$sb_blob")
+  sb_apps='' sb_count=$(($# / 3))
+  SB_UNSAVED='' SB_CHECK=$sb_app
+  # Ctrl-C here leaves values unconfirmed: say so last
+  trap 'echo; unsaved "what was not confirmed yet"; not_finished; exit 130' INT TERM HUP
+  sb_each sb_mark "$@"
+  if [ "$sb_kind" = host ] && [ -r "$KEY_FILE" ]; then mark_key; fi
+  sb_each sb_who "$@"
+  # "a, b and c"
+  case $sb_apps in *", "*) sb_apps="${sb_apps%, *} and ${sb_apps##*, }" ;; esac
   echo
+  if [ -n "${SB_RECOVERED:-}" ]; then
+    echo "These values are NEW: the key, the machine ID and every blob belong to THIS server."
+    echo "Keep the old entries until the old server is gone, then replace them."
+    echo
+  fi
   echo "================== Save these in your password manager =================="
   case $sb_kind in
     host)
@@ -1489,82 +1863,1788 @@ save_block() {
   echo
   echo "1) Secret Encrypting Key -- one per server, the same for every app on it,"
   echo "   never changes by itself"
-  if [ "$sb_kind" != host ]; then
-    echo "   nothing to save: a copy would not open this blob anywhere else."
-  elif [ ! -r "$KEY_FILE" ]; then
-    echo "   $KEY_FILE is not there or cannot be read: nothing to save."
-  elif ! on_terminal; then
-    echo "   not shown, because this output does not go to a terminal. Show it later with:"
-    echo "   sudo base64 -w0 $KEY_FILE; echo"
+  sb_key "$@"
+  echo
+  if [ $# -gt 3 ]; then
+    echo "2) Credstore blob (base64) -- one for each instance, changes every time you save a change"
   else
-    printf '   Show the key? It stays in the scrollback. Type y and Enter (anything else skips): '
-    read -r sb_answer || sb_answer=
-    case $sb_answer in
-      y | Y | yes)
-        echo "   checksum, only for checking (do not save this instead of the key):"
-        echo "   $(checksum_of "$KEY_FILE")"
-        echo "   SAVE THIS LINE, the Secret Encrypting Key:"
-        base64 -w0 "$KEY_FILE" || echo "   could not read $KEY_FILE"
-        echo ;;
-      *)
-        echo "   Skipped. Without it, this blob opens on no other server. Show it later with:"
-        echo "   sudo base64 -w0 $KEY_FILE; echo" ;;
-    esac
+    echo "2) Credstore blob (base64) -- changes every time you save a change"
   fi
-  echo
-  echo "2) Credstore blob (base64) -- changes with every commit"
-  echo "   checksum, only for checking (do not save this instead of the blob):"
-  echo "   $(checksum_of "$sb_blob")"
-  echo "   SAVE THIS LINE, the Credstore blob of $sb_app:"
-  base64 -w0 "$sb_blob" || echo "   could not read $sb_blob"
-  echo
+  sb_each sb_blob_lines "$@"
   echo
   if [ "$sb_kind" = host ]; then
     echo "3) Machine ID -- SAVE THIS LINE, a restored key is accepted only with it:"
-    if [ -r "$MID_FILE" ]; then cat "$MID_FILE"; else echo "   $MID_FILE cannot be read."; fi
+    if [ -r "$MID_FILE" ]; then
+      cat "$MID_FILE"
+      confirm "$MID_FILE" must || unsaved "the machine ID"
+    else
+      echo "   $MID_FILE cannot be read."
+    fi
   else
     echo "3) Machine ID -- not needed: this blob opens on this server only."
   fi
   echo
-  echo "4) To change the values later:"
-  echo "   sudo ${sb_app}-secrets-open"
-  echo "   (then run the editor command it prints)"
-  echo "   sudo ${sb_app}-secrets-commit"
+  echo "4) To change a value later, or to check or see these again:"
+  sb_each sb_command_lines "$@"
   echo
-  echo "5) Check what you saved: run this line, paste ONE saved value, press Enter."
-  echo "   It says which value it is, or NO MATCH."
-  cat <<'CHECK_EOF'
-sudo bash -c 'read -ers -p "Paste ONE saved value, then Enter: " V; echo; S=$(printf %s "$V" | base64 -d 2>/dev/null | sha256sum); unset V; for f in /var/lib/systemd/credential.secret /etc/credstore.encrypted/*-env; do [ -r "$f" ] && [ "$(sha256sum < "$f")" = "$S" ] || continue; case $f in *.secret) echo "MATCH: your Secret Encrypting Key";; *) a=${f##*/}; echo "MATCH: the Credstore blob of ${a%-env}";; esac; exit; done; echo "NO MATCH: save it again"'
-CHECK_EOF
-  echo
-  echo "To restore on a new server (app $sb_app, user $sb_user), Section 8 of:"
+  echo "To restore $sb_apps on a new server, read:"
   echo "   $RESTORE_URL"
   echo "=========================================================================="
-  printf 'Have you saved them in your password manager? [y/N] '
-  read -r sb_saved || sb_saved=n
-  case $sb_saved in
-    [yY]*) echo "Good." ;;
-    *) echo "Save them now, before you clear the screen: the blob changes with your" >&2
-       echo "next commit." >&2 ;;
-  esac
-  echo "Then clear the screen and the scrollback (not every terminal honors this):"
-  printf "  printf '"
-  printf '\\033[H\\033[2J\\033[3J'
-  echo "'"
+  if on_terminal; then
+    echo "Your values are still visible above."
+    echo "Save all three now, if you haven't yet."
+    echo
+    echo "Then press Enter. This window will be cleared, so nobody can read them."
+    read -r _ || :
+    printf '\033[3J\033[H\033[2J'
+  fi
+  trap - INT TERM HUP
 }
 # --- save block end ---
-save_block "/etc/credstore.encrypted/${APP}-env" "$APP" "$APP_USER"
+# --- menu lib begin ---
+# The dialog of "sudo YOUR_APP-secrets-open" on a terminal, and of the first
+# secrets in the installer. Values are read without being shown, are kept in a
+# file on the noswap tmpfs only, and reach programs on standard input or in
+# files, never in an argument.
+MARK="#### ${APP:-}-secrets-open: everything from this line down is NOT committed ####"
+
+VAL=''
+name_ok() {
+  case $1 in
+    '' | [0123456789]* | *[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_]*) return 1 ;;
+  esac
+}
+# Long, or small letters, capitals and digits mixed: likely a value, not a name.
+# 40 is a choice, not measured.
+looks_like_value() {
+  [ ${#1} -le 40 ] || return 0
+  case $1 in *[abcdefghijklmnopqrstuvwxyz]*) ;; *) return 1 ;; esac
+  case $1 in *[ABCDEFGHIJKLMNOPQRSTUVWXYZ]*) ;; *) return 1 ;; esac
+  case $1 in *[0123456789]*) return 0 ;; *) return 1 ;; esac
+}
+# The lines of FILE that get saved: everything above the marker line.
+upper() { awk -v m="$MARK" '$0 == m {exit} {print}' "$1"; }
+names_of() { upper "$1" | sed -n 's/^[[:space:]]*\(export[[:space:]][[:space:]]*\)\{0,1\}\([A-Za-z_][A-Za-z0-9_]*\)=.*/\2/p' | awk '!seen[$0]++'; }
+# Is LINE the line of NAME? Sets VAL to what follows the "=".
+line_of() { # LINE NAME
+  lo=${1#"${1%%[![:space:]]*}"}
+  case $lo in export[[:space:]]*) lo=${lo#export}; lo=${lo#"${lo%%[![:space:]]*}"} ;; esac
+  case $lo in "$2="*) VAL=${lo#*=} ;; *) return 1 ;; esac
+}
+value_in() { # FILE NAME -- VAL is its value; 1 if the name is not there
+  vi_found=1 vi_val=
+  while IFS= read -r vi_line || [ -n "$vi_line" ]; do
+    [ "$vi_line" != "$MARK" ] || break
+    if line_of "$vi_line" "$2"; then vi_found=0 vi_val=$VAL; fi
+  done < "$1"
+  VAL=$vi_val
+  return "$vi_found"
+}
+# Does VAL, the value of NAME, go on in the next lines? Only if it opens a quote
+# that stays open and a later line closes it: a value typed here may well start
+# with a quote.
+quotes_odd() { [ $(($(printf '%s' "$VAL" | tr -dc "$1" | wc -c) % 2)) -eq 1 ]; }
+several_lines() { # NAME
+  case $VAL in \"*) sl_q='"' ;; \'*) sl_q="'" ;; *) return 1 ;; esac
+  quotes_odd "$sl_q" || return 1
+  awk -v m="$MARK" -v n="$1" -v q="$sl_q" '
+    $0 == m { exit }
+    f && gsub(q, q) % 2 { t = $0; sub(/[[:space:]]+(#.*)?$/, "", t); if (substr(t, length(t)) == q) { r = 1; exit } }
+    { l = $0; sub(/^[[:space:]]*/, "", l); sub(/^export[[:space:]]+/, "", l) }
+    index(l, n "=") == 1 { f = 1 }
+    END { exit !r }' "$EDIT_FILE"
+}
+# Sets NAME to VAL, or removes it (no second argument), keeping every other line
+# and the order.
+rewrite() { # NAME [keep]
+  rw_done=0
+  (umask 077; : > "$EDIT_FILE.new")
+  while IFS= read -r rw_line || [ -n "$rw_line" ]; do
+    [ "$rw_line" != "$MARK" ] || break
+    rw_val=$VAL
+    if line_of "$rw_line" "$1"; then
+      VAL=$rw_val
+      if [ -n "${2:-}" ] && [ "$rw_done" -eq 0 ]; then
+        printf '%s%s=%s\n' "${rw_line%%"$1="*}" "$1" "$VAL" >> "$EDIT_FILE.new"
+        rw_done=1
+      fi
+    else
+      VAL=$rw_val
+      printf '%s\n' "$rw_line" >> "$EDIT_FILE.new"
+    fi
+  done < "$EDIT_FILE"
+  if [ -n "${2:-}" ] && [ "$rw_done" -eq 0 ]; then printf '%s=%s\n' "$1" "$VAL" >> "$EDIT_FILE.new"; fi
+  # the lines from the marker on stay where they are
+  awk -v m="$MARK" '$0 == m {f=1} f' "$EDIT_FILE" >> "$EDIT_FILE.new"
+  cat "$EDIT_FILE.new" > "$EDIT_FILE"
+  shred -u "$EDIT_FILE.new"
+}
+
+# VAL is what was typed or pasted, not shown. 1 (with the reason) if unusable.
+read_secret() {
+  if read_hidden "Value (not shown): "; then :; else
+    echo "That was more than one line. Values with several lines go in with e) (the editor)."
+    VAL=
+    return 1
+  fi
+  VAL=$PASTE PASTE=
+  if [ -z "$VAL" ]; then
+    echo "An empty value is not saved."
+    return 1
+  fi
+  if [ -n "$(printf '%s' "$VAL" | tr -d '\t' | LC_ALL=C tr -dc '[:cntrl:]')" ]; then
+    echo "That had control characters (arrow keys or Ctrl keys). Type it again."
+    VAL=
+    return 1
+  fi
+}
+
+# Ask for one secret and put it into EDIT_FILE. 0 added or changed, 1 not.
+add_secret() { # PROMPT
+  printf '%s' "$1"
+  read -r as_name || as_name=
+  [ -n "$as_name" ] || return 1
+  if ! name_ok "$as_name"; then
+    echo "A name has letters, digits and _ only, and does not start with a digit: API_KEY."
+    return 1
+  fi
+  if looks_like_value "$as_name"; then # not repeated on the screen
+    printf 'That looks like a value, not a name. Use it as a name anyway? [y/N] '
+    read -r as_yes || as_yes=
+    case $as_yes in y | Y | yes) ;; *) return 1 ;; esac
+  fi
+  as_did=Added
+  if value_in "$EDIT_FILE" "$as_name"; then
+    if several_lines "$as_name"; then
+      echo "$as_name has several lines: change it with e) (the editor)."
+      return 1
+    fi
+    printf '%s exists already. Replace it? [y/N] ' "$as_name"
+    read -r as_yes || as_yes=
+    case $as_yes in y | Y | yes) ;; *) VAL=; return 1 ;; esac
+    as_did=Changed
+  fi
+  VAL=
+  read_secret || return 1
+  rewrite "$as_name" keep
+  as_unit=characters
+  [ "${#VAL}" -ne 1 ] || as_unit=character
+  echo "$as_did: $as_name (${#VAL} $as_unit)"
+  VAL=
+}
+
+# What differs between the saved secrets and the working copy, names only.
+changes() { # sets ADDED CHANGED REMOVED OTHER COUNT
+  ADDED='' CHANGED='' REMOVED='' OTHER=0 COUNT=0
+  for n in $(names_of "$EDIT_FILE"); do
+    value_in "$EDIT_FILE" "$n"
+    new=$VAL
+    if ! value_in "$ORIG" "$n"; then ADDED="$ADDED $n"; COUNT=$((COUNT + 1))
+    elif [ "$VAL" != "$new" ]; then CHANGED="$CHANGED $n"; COUNT=$((COUNT + 1)); fi
+  done
+  for n in $(names_of "$ORIG"); do
+    if ! value_in "$EDIT_FILE" "$n"; then REMOVED="$REMOVED $n"; COUNT=$((COUNT + 1)); fi
+  done
+  VAL='' new=''
+  if [ "$COUNT" -eq 0 ] && [ "$(upper "$EDIT_FILE" | sha256sum)" != "$(upper "$ORIG" | sha256sum)" ]; then
+    OTHER=1 COUNT=1
+  fi
+}
+
+# A closed terminal sends more than one signal. The cleanup ignores the further
+# ones (shred inherits that), so it is not cut off between two files.
+menu_end() { # shred what is left and unmount
+  trap '' INT TERM HUP
+  for f in "$EDIT_DIR"/*; do
+    [ ! -f "$f" ] || shred -u "$f" 2>/dev/null || true
+  done
+  umount "$EDIT_DIR" 2>/dev/null || true
+  rmdir "$EDIT_DIR" 2>/dev/null || true
+}
+UNCHANGED="Nothing was changed. Your saved secrets are in use."
+# Also in the middle of saving: say what is true by then.
+menu_stop() {
+  menu_end # before anything is written: the terminal may be gone
+  if [ -n "${SAVE_FROM:-}" ] && [ "$(sha256sum < "$BLOB")" != "$SAVE_FROM" ]; then
+    [ "$CONFIRMED" -eq 1 ] || mark_unsaved "$BLOB"
+    echo
+    echo "Your changes are saved. You stopped before the steps that follow were done."
+    echo "Look at the service: sudo systemctl status $APP-secrets.service"
+    echo "Then restart your app, the way you normally do it."
+    [ "$CONFIRMED" -eq 1 ] || say_unsaved
+  else
+    echo
+    echo "$UNCHANGED"
+  fi
+  exit 130
+}
+say_unsaved() {
+  echo "NOT FINISHED: the new blob is not confirmed as saved."
+  echo "When your password manager is open, run:  sudo $APP-secrets-open  and choose d."
+}
+ask_line() { # PROMPT -- ANSWER; Ctrl-D stops like Ctrl-C
+  printf '%s' "$1"
+  read -r ANSWER || menu_stop
+}
+
+# Encrypt and restart through YOUR_APP-secrets-commit, then say what happened.
+save_changes() {
+  dup=$(upper "$EDIT_FILE" | sed -n 's/^[[:space:]]*\(export[[:space:]][[:space:]]*\)\{0,1\}\([A-Za-z_][A-Za-z0-9_]*\)=.*/\2/p' | sort | uniq -d | tr '\n' ' ')
+  if [ -n "$dup" ]; then
+    echo "More than one line sets: ${dup% }. Keep one line per name (choice e)."
+    return 1
+  fi
+  old_blob=$(sha256sum < "$BLOB" 2>/dev/null || true)
+  SAVE_FROM=$old_blob CONFIRMED=0
+  HOOKS_OUT=/run/ros-hooks.$APP
+  : > "$HOOKS_OUT"
+  # 9>&-: a hook that leaves a program running must not keep the dialog's lock
+  if out=$(ROS_FROM_OPEN=1 ROS_HOOKS_OUT=$HOOKS_OUT "$COMMIT" 2>&1 9>&-); then rc=0; else rc=$?; fi
+  if [ "$(sha256sum < "$BLOB")" = "$old_blob" ]; then
+    printf '%s\n' "$out"
+    echo "Nothing was saved (see above)."
+    rm -f "$HOOKS_OUT"
+    SAVE_FROM=
+    return 1
+  fi
+  mark_unsaved "$BLOB" # first: a closed terminal can end this at any line below
+  echo
+  echo "Encrypted and saved."
+  if [ "$rc" -eq 0 ] && running_is_saved; then
+    echo "Our service $APP-secrets.service was restarted. The new values are in RAM."
+  else
+    printf '%s\n' "$out"
+    echo "WARNING: $APP-secrets.service did not come back with the new values. Look with:"
+    echo "  sudo systemctl status $APP-secrets.service"
+    echo "  What runs still has whatever it read before."
+  fi
+  echo
+  echo "SAVE THIS LINE, it replaces the old Credstore blob of $APP in your password manager:"
+  base64 -w0 "$BLOB"
+  echo
+  if confirm "$BLOB"; then CONFIRMED=1; rm -f "$UNSAVED_MARK"; fi
+  echo "The Secret Encrypting Key and the machine ID stay the same."
+  echo
+  ran=$(sed 's|.*/||' "$HOOKS_OUT" | tr '\n' ' ')
+  rm -f "$HOOKS_OUT"
+  case $out in *"hook "*" failed"* | *"skipping hook"* | *"not running hooks"*) printf '%s\n' "$out" | grep -i 'hook' ;; esac
+  if [ -n "$ran" ]; then
+    echo "Ran after saving: ${ran% }"
+  else
+    echo "Most apps read their secrets only when they start."
+    echo ">>> Restart your app now, the way you normally do it. <<<"
+  fi
+  if unsaved_now; then
+    echo
+    say_unsaved
+  fi
+  SAVE_FROM=
+}
+running_is_saved() {
+  systemctl is-active --quiet "$APP-secrets.service" &&
+    systemd-creds decrypt --name="$APP-env" "$BLOB" - 2>/dev/null | cmp -s - "$RUNNING_ENV"
+}
+unsaved_now() { [ -r "$UNSAVED_MARK" ] && [ "$(cat "$UNSAVED_MARK")" = "$(sha256sum < "$BLOB")" ]; }
+
+# b) c) d) e) of the menu
+remove_secret() {
+  [ -n "$(names_of "$EDIT_FILE")" ] || { echo "There is no secret to remove."; return 0; }
+  echo "Names: $(names_of "$EDIT_FILE" | tr '\n' ' ')"
+  ask_line "Which one do you want to remove? "
+  [ -n "$ANSWER" ] || return 0
+  rs=$ANSWER
+  if ! name_ok "$rs" || ! value_in "$EDIT_FILE" "$rs"; then echo "There is no secret of that name."; return 0; fi
+  if several_lines "$rs"; then echo "$rs has several lines: remove it with e) (the editor)."; VAL=; return 0; fi
+  VAL=
+  ask_line "Remove $rs? [y/N] "
+  case $ANSWER in y | Y | yes) rewrite "$rs"; echo "Removed: $rs" ;; esac
+}
+check_saved() {
+  if ! read_hidden "Paste one saved value (not shown), then Enter: "; then echo "That was more than one line."; PASTE=; return 0; fi
+  [ -n "$PASTE" ] || return 0
+  cs_raw=$PASTE
+  for n in $(names_of "$ORIG"); do
+    if value_in "$ORIG" "$n" && [ "$VAL" = "$cs_raw" ]; then echo "   Correct: that is the secret $n."; PASTE='' VAL='' cs_raw=''; return 0; fi
+  done
+  VAL='' cs_raw=''
+  PASTE=$(printf '%s' "$PASTE" | tr -d ' \t\r')
+  if cs_is=$(value_of); then
+    echo "   Correct: that is $cs_is."
+    [ "$cs_is" != "the Secret Encrypting Key" ] || rm -f "$KEY_MARK"
+  else echo "   No match: that is none of the saved values of this server."; fi
+  PASTE=
+}
+show_to_save() {
+  echo "The key, the blob and the machine ID will be visible on this screen."
+  ask_line "Show them? [y/N] "
+  case $ANSWER in y | Y | yes) ;; *) return 0 ;; esac
+  case $(blob_kind "$BLOB") in
+    host) show_key; if confirm "$KEY_FILE" must; then rm -f "$KEY_MARK"; fi ;;
+    *) echo "The blob of this server opens on this server only: there is no key to save." ;;
+  esac
+  echo "SAVE THIS LINE, the Credstore blob of $APP:"
+  base64 -w0 "$BLOB"
+  echo
+  if confirm "$BLOB"; then rm -f "$UNSAVED_MARK"; fi
+  if [ "$(blob_kind "$BLOB")" = host ]; then
+    echo "SAVE THIS LINE, the machine ID:"
+    cat "$MID_FILE"
+    confirm "$MID_FILE" must || true
+  fi
+}
+open_editor() {
+  if ! command -v nano >/dev/null 2>&1; then
+    echo "nano is not installed (apt install nano), so there is no editor. The other choices work."
+    return 0
+  fi
+  # a terminal type this server does not know (common over SSH) must not end
+  # the dialog with changes not yet saved
+  nano "$EDIT_FILE" || TERM=xterm nano "$EDIT_FILE" ||
+    echo "The editor did not start. Your changes are kept; the other choices work."
+}
+
+# Finding drift: the running .env differs from the saved secrets. Names only.
+drift_names() { # sets D_NEW D_OTHER D_MISSING D_SUM
+  D_NEW='' D_OTHER='' D_MISSING='' D_SUM=''
+  [ -f "$RUNNING_ENV" ] || return 0
+  for n in $(names_of "$RUNNING_ENV"); do
+    value_in "$RUNNING_ENV" "$n"
+    new=$VAL
+    if ! value_in "$ORIG" "$n"; then D_NEW="$D_NEW $n"
+    elif [ "$VAL" != "$new" ]; then D_OTHER="$D_OTHER $n"; fi
+  done
+  for n in $(names_of "$ORIG"); do
+    value_in "$RUNNING_ENV" "$n" || D_MISSING="$D_MISSING $n"
+  done
+  VAL='' new=''
+  [ -z "$D_NEW$D_OTHER$D_MISSING" ] || D_SUM=$(sha256sum < "$RUNNING_ENV")
+}
+# 1: go on to the menu without asking anything more; 0: done.
+handle_drift() {
+  drift_names
+  while [ -n "$D_SUM" ]; do
+    hd_sum=$D_SUM
+    echo
+    echo "The running secrets of $APP differ from your saved ones:"
+    [ -z "$D_NEW" ] || echo "  New:          $D_NEW"
+    [ -z "$D_OTHER" ] || echo "  Other value:  $D_OTHER"
+    [ -z "$D_MISSING" ] || echo "  Missing:      $D_MISSING"
+    echo "Did you expect this change?"
+    echo "  k) Keep    save it with your secrets"
+    echo "  u) Undo    go back to your saved secrets"
+    echo "  l) Look    open the editor first"
+    ask_line "k, u or l: "
+    case $ANSWER in k | u | l) ;; *) continue ;; esac
+    drift_names
+    if [ "$D_SUM" != "$hd_sum" ]; then echo "The running secrets changed again meanwhile."; continue; fi
+    case $ANSWER in
+      k)
+        for n in $D_NEW $D_OTHER; do
+          value_in "$RUNNING_ENV" "$n"
+          rewrite "$n" keep
+        done
+        VAL=''
+        [ -z "$D_MISSING" ] || echo "Missing in the running secrets, kept in your saved ones:$D_MISSING"
+        ask_line "Do you want to change something yourself now? [y/N] "
+        case $ANSWER in y | Y | yes) return 0 ;; esac
+        save_changes || return 0
+        menu_end
+        exit 0 ;;
+      u)
+        systemctl reset-failed "$APP-secrets.service" 2>/dev/null || :
+        if systemctl restart "$APP-secrets.service" && running_is_saved; then
+          echo "$UNCHANGED"
+        else
+          echo "Could not write the running secrets again: sudo systemctl status $APP-secrets.service"
+        fi
+        ask_line "Do you want to change something yourself now? [y/N] "
+        case $ANSWER in y | Y | yes) return 0 ;; esac
+        menu_end
+        exit 0 ;;
+      l)
+        { echo "$MARK"
+          echo "# Lines of the running secrets that differ. To keep one, move it ABOVE the"
+          echo "# marker line; everything below the marker is left out."
+          upper "$ORIG" | grep -Fxv -f - "$RUNNING_ENV" || true
+        } >> "$EDIT_FILE"
+        open_editor
+        return 0 ;;
+    esac
+  done
+}
+
+menu_main() {
+  umask 077
+  LC_ALL=C
+  export LC_ALL
+  [ "$(id -u)" -eq 0 ] || { echo "Run as root: sudo $APP-secrets-open" >&2; exit 1; }
+  if [ -e "/proc/$$/coredump_filter" ]; then echo 0 > "/proc/$$/coredump_filter"; fi
+  EDIT_DIR=/run/$APP-secrets-edit
+  EDIT_FILE=$EDIT_DIR/env.edit
+  ORIG=$EDIT_DIR/saved
+  BLOB=$CRED_DIR/$APP-env
+  RUNNING_ENV=/run/$APP-secrets/.env
+  COMMIT=/usr/local/sbin/$APP-secrets-commit
+  UNSAVED_MARK=/var/lib/ram-only-secrets/$APP.unsaved-blob
+  # one window at a time: a second one would work on the same copy
+  if command -v flock >/dev/null 2>&1; then
+    exec 9> "/run/ros-open.$APP.lock"
+    flock -n 9 || { echo "$APP-secrets-open is already open in another window. Finish there first."; exit 1; }
+  fi
+  "/usr/local/sbin/$APP-secrets-guard" mount "$EDIT_DIR" >/dev/null || exit 1
+  install -d -m 0700 "$EDIT_DIR"
+  trap menu_stop INT TERM HUP
+  trap menu_end EXIT
+  resume=0
+  if [ -f "$EDIT_FILE" ]; then
+    echo "An unfinished change is there."
+    echo "  e) Edit    go on with it"
+    echo "  c) Cancel  forget it; your saved secrets stay"
+    ANSWER=
+    while [ "$ANSWER" != e ] && [ "$ANSWER" != c ]; do ask_line "e or c: "; done
+    if [ "$ANSWER" = e ]; then resume=1; else shred -u "$EDIT_FILE"; echo "$UNCHANGED"; fi
+  fi
+  systemd-creds decrypt --name="$APP-env" "$BLOB" "$ORIG"
+  [ "$resume" -eq 1 ] || cp "$ORIG" "$EDIT_FILE"
+  [ "$resume" -eq 1 ] || handle_drift
+  while :; do
+    changes
+    echo
+    echo "Secrets of $APP:  $(names_of "$EDIT_FILE" | tr '\n' ' ')"
+    [ "$COUNT" -eq 0 ] || echo "Not saved yet: $COUNT $([ "$COUNT" -eq 1 ] && echo change || echo changes)"
+    if unsaved_now; then echo "The newest Credstore blob is not confirmed as saved: choose d."; fi
+    if key_unsaved_now; then echo "The Secret Encrypting Key is not confirmed as saved: choose d."; fi
+    echo "What would you like to do?"
+    echo "  a) Add or change a secret"
+    echo "  b) Remove a secret"
+    echo "  c) Check a saved value"
+    echo "  d) Show what to save (key, blob, machine ID)"
+    echo "  e) Open everything in the editor"
+    echo "  f) Exit"
+    ask_line "a, b, c, d, e or f: "
+    [ -f "$EDIT_FILE" ] || { echo "The change was saved or cancelled somewhere else. Start again."; return 1; }
+    case $ANSWER in
+      a) add_secret "Name: " || true ;;
+      b) remove_secret ;;
+      c) check_saved ;;
+      d) show_to_save ;;
+      e) open_editor ;;
+      f)
+        changes
+        [ "$COUNT" -gt 0 ] || return 0
+        [ -z "$ADDED" ] || echo "Added:  $ADDED"
+        [ -z "$CHANGED" ] || echo "Changed:$CHANGED"
+        [ -z "$REMOVED" ] || echo "Removed:$REMOVED"
+        [ "$OTHER" -eq 0 ] || echo "Other lines changed (comments or order)."
+        ANSWER=
+        while [ "$ANSWER" != y ] && [ "$ANSWER" != n ]; do ask_line "Save these changes? [y/n] "; done
+        if [ "$ANSWER" = n ]; then echo "$UNCHANGED"; return 0; fi
+        if save_changes; then return 0; fi ;;
+    esac
+  done
+}
+# --- menu lib end ---
+# --- recovery lib begin ---
+# The checks on what is pasted at a recovery, and what systemd's answers mean.
+# A host key file is 16 bytes of machine ID and 4096 of key: 5484 characters in
+# base64 (systemd v259, src/shared/creds-util.c).
+key_decode() { # PASTE OUTFILE
+  if [ "${#1}" -ne 5484 ]; then
+    echo "That is not the whole key: it has ${#1} characters, the key has 5484. Paste it again."
+    return 1
+  fi
+  # printf is a shell builtin: the value is in no command line.
+  if ! printf '%s' "$1" | base64 -d > "$2" 2>/dev/null || [ "$(wc -c < "$2" | tr -d ' ')" != 4112 ]; then
+    rm -f "$2"
+    echo "That is not the saved key line. Paste it again."
+    return 1
+  fi
+  chmod 400 "$2"
+}
+blob_decode() { # PASTE OUTFILE
+  if printf '%s' "$1" | base64 -d > "$2" 2>/dev/null && [ -s "$2" ]; then return 0; fi
+  rm -f "$2"
+  echo "That is not the whole blob. Paste it again."
+  return 1
+}
+mid_ok() {
+  [ "${#1}" -eq 32 ] || return 1
+  case $1 in *[!0123456789abcdef]*) return 1 ;; esac
+}
+# explain_decrypt APP ERRFILE KEYCOPY -- after a decrypt that failed. Status 10:
+# key and machine ID do not fit; 11: key or blob wrong; 12: wrong app name; 13:
+# blob cut off. systemd deletes a key file whose machine ID is another one, so a
+# copy that is gone says so on every version.
+explain_decrypt() {
+  if [ ! -e "$3" ]; then
+    echo "This key and this machine ID do not belong together. Check both: the machine ID"
+    echo "is that of the OLD server."
+    return 10
+  fi
+  ed_err=$(cat "$2")
+  case $ed_err in
+    unshare:* | *"mount:"*)
+      echo "The private mount for this one command did not work:"
+      echo "  $ed_err"
+      echo "Nothing is wrong with your values. Use the manual way, in DISASTER-RECOVERY.md."
+      return 14 ;;
+    *"Embedded credential name '"*)
+      ed_name=${ed_err#*"Embedded credential name '"}
+      ed_name=${ed_name%%"'"*}
+      echo "This blob is for the app \"${ed_name%-env}\", not \"$1\". Use that name."
+      return 12 ;;
+    *"too short"*)
+      echo "That is not the whole blob. Paste it again."
+      return 13 ;;
+    *)
+      echo "This blob does not open with this key. Either the blob is from another server,"
+      echo "or one of the two is damaged. If both are right: the manual way, in DISASTER-RECOVERY.md."
+      echo "  systemd says: $ed_err"
+      return 11 ;;
+  esac
+}
+# --- recovery lib end ---
+
+# The notifier's sender, carried inside this file so that one download is enough.
+# It is notify/telegram.sh, unchanged (tests/run.sh checks that).
+write_sender() { # FILE
+  cat > "$1" <<'SENDER_EOF'
+#!/bin/sh
+# notify/telegram.sh -- send the drift check's reports to Telegram as well as the
+# journal (documentation/NOTIFICATIONS.md, Section 10). Installed as
+# /usr/local/sbin/ram-only-secrets-telegram. The installer
+# (ram-only-secrets-install.sh) carries a copy of this file and does it for you.
+#
+#   sudo sh telegram.sh install [NAME]        user, sender and drift hook (safe to repeat);
+#                                             NAME is the instance, "guardian" without it
+#   sudo sh telegram.sh install NAME --replace   overwrite a sender or hook that differs
+#   sudo sh telegram.sh install NAME --check     only say whether something differs
+#   sudo ram-only-secrets-telegram chat-id    show the chat IDs that wrote to your bot
+#                                             (asks for the token, hidden, if not installed yet)
+#   sudo ram-only-secrets-telegram test       send one test message through the real path
+#   sudo ram-only-secrets-telegram test --dry-run      print it, send nothing
+#   sudo ram-only-secrets-telegram remove     remove the hook and the sender
+#
+# The bot token and the chat ID are secrets like any other: they live in their own
+# instance of this pipeline in RAM, readable only by the user of the same name.
+# The name is always "guardian". They never appear in an argument, a unit file, the journal or on
+# disk in clear text. A message carries names only, never a value.
+set -eu
+
+# 'install NAME' writes the chosen name into the installed copy.
+APP=guardian
+ENV_FILE=/run/$APP-secrets/.env
+BIN=/usr/local/sbin/ram-only-secrets-telegram
+HOOK_DIR=/etc/ram-only-secrets/drift.d
+HOOK=/etc/ram-only-secrets/drift.d/50-telegram
+HOOK_OWNER=0
+UNIT_DIR=/etc/systemd/system
+CRED_DIR=/etc/credstore.encrypted
+RUN_DIR=/run
+# what marks an account this sender (or the installer) made
+MARK='ram-only-secrets notifier'
+API=https://api.telegram.org
+
+say() { printf '%s\n' "telegram: $*"; }
+die() { die_rc=$1; shift; say "$*" >&2; exit "$die_rc"; }
+need_root() { [ "$(id -u)" -eq 0 ] || die 3 "run this as root (sudo)"; }
+
+usage() {
+  sed -n 's/^#   //p' "$0"
+  exit 64
+}
+
+# The server's name, for the message. Anything unexpected in it is not passed on.
+server() {
+  srv=$(hostname 2> /dev/null || true)
+  case $srv in '' | *[!A-Za-z0-9.-]*) srv="(unnamed server)" ;; esac
+  printf '%s' "$srv"
+}
+
+# Only names may get into a message: anything else is refused, not escaped.
+check_app() {
+  case $1 in '' | *[!A-Za-z0-9._-]*) die 2 "refused: an app name has letters, digits, . _ - only" ;; esac
+}
+check_names() {
+  case $1 in *[!A-Za-z0-9_\ ]*) die 2 "refused: a name list has letters, digits, _ and spaces only" ;; esac
+}
+list() {
+  if [ -z "$1" ]; then printf '%s' -; return; fi
+  sep=
+  out=
+  for n in $1; do
+    # Telegram takes 4096 characters; a long list is cut, the steps below it are not.
+    if [ "${#out}" -gt 900 ]; then out="$out, ... (all names: see the journal)"; break; fi
+    out="$out$sep$n"
+    sep=', '
+  done
+  printf '%s' "$out"
+}
+
+# message EVENT APP ADDED CHANGED MISSING -- line breaks are written as \n,
+# which is what curl's config file and printf %b understand.
+message() {
+  srv=$(server)
+  case $1 in
+    drift) printf '%s' "Your secrets changed on server $srv, app $2\nThe running .env no longer matches your saved secrets.\nNew: $(list "$3")\nOther value: $(list "$4")\nMissing: $(list "$5")\nNames only, no values.\nWhat to do on $srv:\nsudo $2-secrets-open" ;;
+    resolved) printf '%s' "Secrets back to normal on server $srv, app $2\nThe running .env matches your saved secrets again. Nothing to do." ;;
+    error) printf '%s' "Watcher FAILED on server $srv, app $2\nThe running .env could not be compared with your saved secrets.\nWhat to do on $srv:\nsudo journalctl -u $2-secrets-drift.service" ;;
+    test) printf '%s' "TEST from server $srv\nReports about changed secrets on this server reach you on Telegram. Nothing is wrong." ;;
+    *) die 2 "refused: unknown event '$1'" ;;
+  esac
+}
+
+# val NAME: the value of NAME in the RAM .env, one pair of quotes removed.
+val() {
+  sed -n "s/^$1=//p" "$ENV_FILE" | head -n 1 | sed -e 's/^"\(.*\)"$/\1/' -e "s/^'\(.*\)'\$/\1/"
+}
+
+# valn NEW OLD: the value of NEW, else that of OLD. A blob saved before the
+# reports were called guardian holds WAECHTER_BOT_TOKEN and WAECHTER_CHAT_ID; it
+# keeps working, and when both are there the new name wins.
+valn() {
+  vn=$(val "$1")
+  [ -n "$vn" ] || vn=$(val "$2")
+  printf '%s' "$vn"
+}
+
+# No token in a core dump of this shell or of curl (COMPONENTS.md Section 4.4).
+no_dump() {
+  if [ -e /proc/$$/coredump_filter ]; then echo 0 > /proc/$$/coredump_filter; fi
+}
+
+# check_token WHERE: tok looks like a bot token; WHERE names its source.
+check_token() {
+  case $tok in
+    [0-9]*:?*) ;;
+    *) die 3 "GUARDIAN_BOT_TOKEN $1 is missing or is not a bot token (digits, a colon, letters)" ;;
+  esac
+  case $tok in *[!A-Za-z0-9:_-]*) die 3 "GUARDIAN_BOT_TOKEN $1 has characters a bot token cannot have" ;; esac
+}
+
+read_token() {
+  no_dump
+  [ -r "$ENV_FILE" ] || die 3 "cannot read $ENV_FILE: is the instance $APP installed and $APP-secrets.service active?"
+  tok=$(valn GUARDIAN_BOT_TOKEN WAECHTER_BOT_TOKEN)
+  check_token "in $ENV_FILE"
+}
+
+# Before the instance exists: ask for the token, without showing it. It stays in
+# this process's memory only, never in a file, an argument or the shell history.
+ask_token() {
+  no_dump
+  printf 'Paste the bot token (it is not shown), then press Enter: ' >&2
+  if [ -t 0 ]; then
+    trap 'stty echo' EXIT
+    trap 'exit 130' INT TERM
+    stty -echo
+  fi
+  read -r tok || tok=
+  if [ -t 0 ]; then
+    stty echo
+    trap - EXIT INT TERM
+    printf '\n' >&2
+  fi
+  check_token "you pasted"
+}
+
+read_chat() {
+  chat=$(valn GUARDIAN_CHAT_ID WAECHTER_CHAT_ID)
+  case $chat in
+    '' | *[!A-Za-z0-9_@-]*) die 3 "GUARDIAN_CHAT_ID in $ENV_FILE is missing or is not a chat ID (a number, or @channelname)" ;;
+  esac
+}
+
+# call METHOD [CONFIG_LINE...]: one request to the Bot API. The token goes to
+# curl in its config on standard input, never in an argument. Network errors and
+# "too many requests" are tried three times in all, within the hook's 60 seconds.
+call() {
+  call_method=$1
+  shift
+  {
+    printf 'url = "%s/bot%s/%s"\n' "$API" "$tok" "$call_method"
+    for line in "$@"; do printf '%s\n' "$line"; done
+  } | curl -q -sS --connect-timeout 10 --max-time 10 --retry 2 --retry-delay 5 --retry-max-time 40 --retry-all-errors -K - 2> /dev/null
+}
+
+# why CURL_STATUS REPLY: what went wrong, in words.
+why() {
+  case $1 in
+    0) ;;
+    6) printf '%s' "no network: api.telegram.org cannot be resolved (DNS)"; return ;;
+    7) printf '%s' "no network: api.telegram.org cannot be reached"; return ;;
+    28) printf '%s' "no network: Telegram did not answer in time"; return ;;
+    35 | 51 | 60) printf '%s' "the secure connection to api.telegram.org failed (check the clock and the CA certificates)"; return ;;
+    *) printf '%s' "curl failed with exit status $1"; return ;;
+  esac
+  code=$(printf '%s' "$2" | sed -n 's/.*"error_code":\([0-9]*\).*/\1/p')
+  # Telegram's own words, without anything but plain characters.
+  desc=$(printf '%s' "$2" | sed -n 's/.*"description":"\([^"]*\)".*/\1/p' | tr -cd 'A-Za-z0-9 .,:;()_-' | cut -c1-120)
+  case $code:$desc in
+    401:*) printf '%s' "the bot token is wrong or was revoked (HTTP 401)" ;;
+    404:*) printf '%s' "the bot token is wrong (HTTP 404)" ;;
+    400:*"chat not found"*) printf '%s' "the chat ID is wrong, or you never pressed Start in your bot's chat" ;;
+    403:*"initiate"*) printf '%s' "open your bot in Telegram and press Start: a bot cannot write first" ;;
+    403:*"blocked"*) printf '%s' "you blocked the bot in Telegram: unblock it" ;;
+    403:*"not a member"* | 403:*"kicked"*) printf '%s' "the bot is not in that group or channel" ;;
+    409:*) printf '%s' "this bot has a webhook set, so chat IDs cannot be read with it (a new bot has none)" ;;
+    429:*) printf '%s' "too many messages: Telegram asks to wait" ;;
+    :*) printf '%s' "Telegram's answer could not be read" ;;
+    *) printf '%s' "Telegram refused (HTTP $code): $desc" ;;
+  esac
+}
+
+# send [--dry-run] EVENT APP ADDED CHANGED MISSING -- runs as the notifier's user.
+send() {
+  dry=0
+  if [ "${1:-}" = --dry-run ]; then dry=1; shift; fi
+  event=${1:-} app=${2:-} added=${3:-} changed=${4:-} missing=${5:-}
+  check_app "$app"
+  check_names "$added"
+  check_names "$changed"
+  check_names "$missing"
+  case $event in drift | resolved | error | test) ;; *) die 2 "refused: unknown event '$event'" ;; esac
+  text=$(message "$event" "$app" "$added" "$changed" "$missing")
+  if [ "$dry" = 1 ]; then
+    printf '%b\n' "$text"
+    say "dry run: nothing was sent"
+    return 0
+  fi
+  read_token
+  read_chat
+  if reply=$(call sendMessage "data = \"chat_id=$chat\"" "data-urlencode = \"text=$text\""); then status=0; else status=$?; fi
+  case $status:$reply in
+    0:*'"ok":true'*) say "Telegram accepted the message ($event, $app)"; return 0 ;;
+  esac
+  say "Telegram NOT sent: $(why "$status" "$reply"). The report is in the journal only." >&2
+  return 1
+}
+
+# One line per chat: its ID, then what it is called, as far as Telegram says.
+chat_ids() {
+  printf '%s' "$1" | grep -o '"chat":{[^}]*}' | while IFS= read -r c; do
+    id=$(printf '%s' "$c" | sed -n 's/.*"id":\(-\{0,1\}[0-9]*\).*/\1/p')
+    [ -n "$id" ] || continue
+    who=
+    for k in type title first_name last_name username; do
+      v=$(printf '%s' "$c" | sed -n "s/.*\"$k\":\"\([^\"]*\)\".*/\1/p" | tr -d '\\[:cntrl:]')
+      [ -n "$v" ] || continue
+      if [ "$k" = username ]; then v=@$v; fi
+      who="$who${who:+, }$v"
+    done
+    printf '%s\n' "$id${who:+ ($who)}"
+  done | LC_ALL=C sort -u
+}
+
+# chat-id, run as the notifier's user
+read_chats() {
+  if [ -e "$ENV_FILE" ]; then read_token; else ask_token; fi
+  if reply=$(call getUpdates); then status=0; else status=$?; fi
+  case $status:$reply in
+    0:*'"ok":true'*) ;;
+    *) die 1 "could not ask Telegram: $(why "$status" "$reply")" ;;
+  esac
+  chats=$(chat_ids "$reply")
+  if [ -z "$chats" ]; then
+    say "no messages yet. Open your bot in Telegram, send it any message, and run this again (Telegram keeps them 24 hours)."
+    return 1
+  fi
+  say "chat IDs that wrote to your bot (put yours in as GUARDIAN_CHAT_ID):"
+  printf '%s\n' "$chats"
+}
+
+as_user() { setpriv --reuid="$APP" --regid="$APP" --init-groups --no-new-privs -- "$BIN" "$@"; }
+
+# find-chat, run as the user $APP by the installer's guide: the token on standard
+# input, the chat IDs alone on standard output. 0 found, 1 no message yet,
+# 2 network or other trouble, 3 not a token, 4 Telegram refuses the token.
+find_chat() {
+  no_dump
+  read -r tok || tok=
+  check_token "you pasted"
+  if reply=$(call getUpdates); then status=0; else status=$?; fi
+  case $status:$reply in
+    0:*'"ok":true'*) ;;
+    0:*'"error_code":401'* | 0:*'"error_code":404'*) die 4 "$(why "$status" "$reply")" ;;
+    *) die 2 "$(why "$status" "$reply")" ;;
+  esac
+  chats=$(chat_ids "$reply")
+  [ -n "$chats" ] || return 1
+  printf '%s\n' "$chats"
+}
+
+# The drift check runs a hook only if it and its directory belong to root and nobody
+# else can write to them; say so before a test claims that all is well.
+check_hook() {
+  [ -f "$HOOK" ] || die 3 "no hook at $HOOK: run 'sudo sh telegram.sh install' first"
+  for f in "$HOOK_DIR" "$HOOK"; do
+    if [ "$(stat -c %u "$f")" != "$HOOK_OWNER" ] || [ -n "$(find "$f" -maxdepth 0 -perm /022)" ]; then
+      die 3 "$f is not owned by root, or others can write to it: the watcher would skip the hook"
+    fi
+  done
+  [ -x "$HOOK" ] || die 3 "$HOOK is not executable: the watcher would skip it"
+  [ -x "$BIN" ] || die 3 "no sender at $BIN: run 'sudo sh telegram.sh install' again"
+}
+
+cmd_test() {
+  need_root
+  if [ "${1:-}" = --dry-run ]; then
+    send --dry-run test "$APP" "" "" ""
+    return
+  fi
+  check_hook
+  id "$APP" > /dev/null 2>&1 || die 3 "no user $APP: run 'sudo sh telegram.sh install' first"
+  # the token's own instance has a drift check too: it does not count
+  others=0
+  for u in "$UNIT_DIR"/*-secrets-drift.path; do
+    if [ -e "$u" ] && [ "$u" != "$UNIT_DIR/$APP-secrets-drift.path" ]; then others=1; fi
+  done
+  [ "$others" = 1 ] ||
+    say "note: no app on this server has a watcher yet, so there will be nothing to report (Section 4.6)"
+  # the real path: the hook, the user, the token
+  "$HOOK" test "$APP" "" "" ""
+}
+
+# 0: NAME is free, or is an account made for this: a system account of its own
+# without login, which this sender made, or which has an instance of this
+# pipeline, or is "guardian". 1: any other account. 2: a group only. The bot
+# token is readable by this account, and the sender runs as it, so the accounts
+# of the distribution (www-data, lp, messagebus) are not taken, though they look
+# alike.
+account() {
+  if ! pw=$(getent passwd "$1" 2> /dev/null); then
+    if getent group "$1" > /dev/null 2>&1; then return 2; fi
+    return 0
+  fi
+  uid=$(printf '%s' "$pw" | cut -d: -f3)
+  home=$(printf '%s' "$pw" | cut -d: -f6)
+  shell=$(printf '%s' "$pw" | cut -d: -f7)
+  [ "${uid:-0}" -gt 0 ] && [ "$uid" -lt 1000 ] || return 1
+  case $shell in */nologin | */false) ;; *) return 1 ;; esac
+  [ "$(id -gn "$1" 2> /dev/null)" = "$1" ] || return 1
+  if [ -e "$CRED_DIR/$1-env" ] || [ -d "$RUN_DIR/$1-secrets" ]; then return 0; fi
+  [ "$(printf '%s' "$pw" | cut -d: -f5)" = "$MARK" ] && return 0
+  [ "$1" = guardian ] && [ "$home" = /nonexistent ]
+}
+
+hook_text() {
+  cat <<HOOK_EOF
+#!/bin/sh
+# Written by ram-only-secrets-telegram install: hand a drift report (names only) to the
+# sender, as the user $APP, the only one who can read the bot token.
+exec setpriv --reuid=$APP --regid=$APP --init-groups --no-new-privs -- $BIN send "\$@"
+HOOK_EOF
+}
+
+cmd_install() {
+  need_root
+  name=${1:-$APP}
+  case $name in
+    -* | *[!abcdefghijklmnopqrstuvwxyz0123456789_-]*)
+      die 2 "refused: an instance name has lowercase letters, digits, - and _ only, not starting with -" ;;
+  esac
+  [ "${#name}" -le 32 ] || die 2 "refused: an instance name has at most 32 characters"
+  APP=$name
+  ENV_FILE_OF_NAME=/run/$APP-secrets/.env
+  account "$APP" || die 3 "$APP cannot be the notifier: it needs an account of its own (a system account without login), or a free name"
+  # Nothing that differs from what this run would write is overwritten unasked.
+  if [ "${2:-}" != --replace ]; then
+    other=
+    if [ -e "$BIN" ] && [ "$(cd "$(dirname "$0")" && pwd)/$(basename "$0")" != "$BIN" ] &&
+       ! sed "s/^APP=.*/APP=$APP/" "$0" | cmp -s - "$BIN"; then other=$BIN; fi
+    if [ -e "$HOOK" ] && ! hook_text | cmp -s - "$HOOK"; then other="$other${other:+ and }$HOOK"; fi
+    if [ -n "$other" ]; then
+      now=
+      [ ! -r "$HOOK" ] || now=$(sed -n 's/.*--reuid=\([^ ]*\) .*/\1/p' "$HOOK" | head -n 1)
+      reason='changed by hand, or from another version'
+      if [ -n "$now" ] && [ "$now" != "$APP" ]; then
+        say "reports go to the notifier \"$now\" at the moment, not to \"$APP\"."
+        reason="set up for the notifier \"$now\""
+      fi
+      say "not changed: $other ($reason). '--replace' overwrites, any change made by hand too."
+      exit 5
+    fi
+  fi
+  [ "${2:-}" != --check ] || return 0
+  for t in curl setpriv useradd install; do
+    command -v "$t" > /dev/null 2>&1 || die 3 "$t is missing (on Debian and Ubuntu: apt install curl util-linux passwd)"
+  done
+  getent passwd "$APP" > /dev/null 2>&1 ||
+    useradd --system --user-group --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin --comment "$MARK" "$APP"
+  if [ "$(cd "$(dirname "$0")" && pwd)/$(basename "$0")" != "$BIN" ]; then
+    install -m 0755 -o root -g root "$0" "$BIN"
+  fi
+  sed "s/^APP=.*/APP=$APP/" "$BIN" > "$BIN.new" && cat "$BIN.new" > "$BIN"
+  rm -f "$BIN.new"
+  install -d -m 0755 "$HOOK_DIR"
+  hook_text > "$HOOK"
+  chown root:root "$HOOK"
+  chmod 0750 "$HOOK"
+  say "installed $BIN and the hook $HOOK, user $APP"
+  for h in "$HOOK_DIR"/*; do
+    [ "$h" = "$HOOK" ] || [ ! -x "$h" ] || say "note: $h gets the reports too; two senders mean two messages"
+  done
+  if [ -r "$ENV_FILE" ] || [ -r "$ENV_FILE_OF_NAME" ]; then
+    say "the token instance is there. Next: sudo $BIN test"
+  else
+    say "next: press Start in your bot's chat, then find your chat ID (Section 10.3):"
+    printf '%s\n' "  sudo $BIN chat-id"
+    say "then put token and chat ID into their own instance of this pipeline:"
+    printf '%s\n' "  sudo ./ram-only-secrets-install.sh $APP $APP"
+  fi
+}
+
+cmd_remove() {
+  need_root
+  rm -f "$HOOK" "$BIN"
+  say "removed the hook and the sender. Reports go to the journal only."
+  say "the instance $APP (with the token) is still there: Section 10.7 removes it."
+}
+
+case ${1:-} in
+  install) shift; cmd_install "$@" ;;
+  test) shift; cmd_test "$@" ;;
+  send) shift; send "$@" ;;
+  chat-id) need_root; check_hook; as_user chat-id-read ;;
+  chat-id-read) read_chats ;;
+  find-chat) find_chat ;;
+  account) account "${2:-}" ;;
+  remove) cmd_remove ;;
+  *) usage ;;
+esac
+SENDER_EOF
+}
+
+# ---------------------------------------------------------------------------
+# The guide: what runs when the installer is started without arguments.
+# ---------------------------------------------------------------------------
+SENDER_BIN=/usr/local/sbin/ram-only-secrets-telegram
+SENDER_HOOK=/etc/ram-only-secrets/drift.d/50-telegram
+TG_STATE=/run/ros-guide-notifier
+SENDER_TMP=/run/ros-guide-sender
+REC_DIR=/run/ros-recover
+TTY_SAVED=$(stty -g)
+ANSWER='' PASTE=''
+
+ask() { # PROMPT -- the answer is in ANSWER
+  printf '%s' "$1"
+  if ! read -r ANSWER; then
+    echo
+    echo "No input. Stopped." >&2
+    exit 1
+  fi
+}
+said_yes() { case $ANSWER in y | Y | yes) return 0 ;; esac; return 1; }
+
+step() { echo; echo "Step $1: $2"; }
+
+installed() { [ -e "/etc/credstore.encrypted/$1-env" ] || [ -e "/usr/local/sbin/$1-secrets-open" ]; }
+
+# Checks APP and APP_USER and sets APP_UID and APP_HOME. 1 if not usable, with
+# the reason printed. The checks exit on a problem, hence the subshells.
+check_account() {
+  (name_check "$APP" "$APP_USER" "") || return 1
+  if ! APP_UID=$(id -u "$APP_USER" 2>/dev/null); then
+    echo "Could not determine a UID for '$APP_USER' -- does that user exist yet?" >&2
+    return 1
+  fi
+  if ! (app_account) >/dev/null 2>&1; then
+    (app_account) || return 1
+  fi
+  app_account
+}
+
+# whoever can administer the server should not be what an app runs as
+admin_ok() { # PREFIX
+  ao_admin=0
+  [ "$(id -u "$APP_USER")" -ne 0 ] || ao_admin=1
+  for g in $(id -nG "$APP_USER"); do
+    case $g in root | sudo | admin | wheel | docker | lxd | incus-admin | disk) ao_admin=1 ;; esac
+  done
+  [ "$ao_admin" -eq 1 ] || return 0
+  echo "${1}Warning: $APP_USER can administer this server, so whatever runs as it can read these"
+  echo "${1}secrets and much more."
+  ask "${1}Use it anyway? [y/N] "
+  said_yes
+}
+
+# A system account for the app: its own group, no password, no login, no sudo.
+# With a home folder, which programs often expect.
+create_user() { # PREFIX
+  echo "${1}There is no user $APP_USER. If the app is not installed yet, install it first: it"
+  echo "${1}usually creates its own user."
+  ask "${1}Create the user $APP_USER now? [y/N] "
+  said_yes || return 1
+  cu_home=/var/lib/$APP_USER cu_new=1
+  [ ! -e "$cu_home" ] || cu_new=0
+  useradd --system --user-group --create-home --home-dir "$cu_home" --shell /usr/sbin/nologin "$APP_USER" || return 1
+  if [ "$cu_new" -eq 1 ]; then
+    chmod 750 "$cu_home"
+  else
+    echo "${1}The folder $cu_home was there already and is left as it is."
+  fi
+  echo "${1}Created $APP_USER: no password, no login, no sudo. It reads only this app's secrets."
+  echo "${1}Your app must run as this user (in a systemd service: User=$APP_USER)."
+}
+
+ask_account() { # PREFIX [new] -- sets APP, APP_USER, APP_UID, APP_HOME
+  while :; do
+    ask "${1}App name (small letters, digits, - and _): "
+    APP=$ANSWER
+    if [ "$APP" = guardian ]; then
+      echo "${1}guardian is the name of the Telegram reports. Choose another name for your app."
+      continue
+    fi
+    # before a user is asked for or made
+    if [ "${2:-}" = new ] && installed "$APP"; then
+      echo "$APP is already installed here. Change its values with sudo $APP-secrets-open. Nothing has been changed."
+      exit 1
+    fi
+    ask "${1}Which user does your app run as? (for example caddy): "
+    APP_USER=$ANSWER
+    (name_check "$APP" "$APP_USER" "") || continue
+    if id -u "$APP_USER" >/dev/null 2>&1; then
+      echo "${1}Found: $APP_USER."
+      admin_ok "$1" || continue
+    else
+      create_user "$1" || continue
+    fi
+    check_account && return 0
+  done
+}
+
+add_to_screen() { FINAL="$FINAL /etc/credstore.encrypted/$APP-env $APP $APP_USER"; }
+
+final_screen() {
+  [ -n "$FINAL" ] || return 0
+  # the names are checked: no blanks, no wildcard characters
+  # shellcheck disable=SC2086
+  save_block $FINAL
+}
+
+# --- Telegram ---------------------------------------------------------------
+
+telegram_tools() {
+  for t in curl setpriv useradd userdel; do
+    if ! command -v "$t" >/dev/null 2>&1; then
+      echo "$t is missing, so Telegram is left out. Install it (Debian and Ubuntu:"
+      echo "apt install curl util-linux passwd) and run the installer again, choice 2."
+      return 1
+    fi
+  done
+}
+
+# find_chat_call: token on standard input, never in an argument.
+find_chat() {
+  printf '%s\n' "$TOKEN" | setpriv --reuid="$NOTIFY_NAME" --regid="$NOTIFY_NAME" --init-groups --no-new-privs -- sh "$SENDER_TMP" find-chat
+}
+
+# The bot token and the chat ID. 0: TOKEN and CHAT are set; 1: skipped.
+ask_bot() { # STEP TOTAL
+  echo "Make a bot in Telegram: write /newbot to @BotFather and copy the token."
+  while :; do
+    paste_line "Paste the bot token (it is not shown), then press Enter (s skips Telegram): "
+    TOKEN=$PASTE
+    PASTE=
+    [ "$TOKEN" != s ] || return 1
+    step "$1 of $2" "your chat"
+    ask "Open your bot in Telegram and press Start. Then press Enter here. "
+    while :; do
+      if chats=$(find_chat); then rc=0; else rc=$?; fi
+      case $rc in
+        3 | 4) echo "Paste the token again."; break ;;
+        1) ask "No message yet. Open your bot in Telegram, send it any message, then press Enter
+(or type s and Enter to skip Telegram). " ;;
+        0)
+          # one line per chat: the ID, then what it is called. Anyone can write to
+          # a bot, so no chat is taken without a clear yes.
+          if [ "$(printf '%s\n' "$chats" | wc -l)" -eq 1 ]; then
+            echo "A chat wrote to your bot: $chats"
+            ask "Is it yours? The messages go there. [y/N] "
+            if said_yes; then CHAT=${chats%% *}; return 0; fi
+            ask "Write to your bot from your own chat, then press Enter (s skips). "
+          else
+            echo "Several chats wrote to your bot:"
+            printf '%s\n' "$chats" | sed 's/^/  /'
+            ask "Type the ID of yours: "
+            for c in $(printf '%s\n' "$chats" | sed 's/ .*//'); do
+              if [ "$c" = "$ANSWER" ]; then CHAT=$c; return 0; fi
+            done
+            echo "That is not one of them."
+          fi ;;
+        *) ask "Press Enter to try again (s skips Telegram). " ;;
+      esac
+      [ "$ANSWER" != s ] || return 1
+    done
+  done
+}
+
+# An instance of that name is already here. Nothing of it is changed.
+# 0: use it for the reports.
+use_existing() {
+  echo "An instance \"$NOTIFY_NAME\" is already installed here. Its secrets are not changed."
+  echo "Nothing of yours is overwritten without asking."
+  ue_env=/run/$NOTIFY_NAME-secrets/.env
+  if [ ! -r "$ue_env" ]; then
+    echo "$ue_env is not there: check $NOTIFY_NAME-secrets.service, then run choice 2 again."
+    return 1
+  fi
+  ue_names=$(sed -n 's/^\([A-Za-z_][A-Za-z0-9_]*\)=..*/\1/p' "$ue_env" | tr '\n' ' ')
+  echo "It has these names: ${ue_names% }"
+  if ! installed "$NOTIFY_NAME"; then
+    echo "This pipeline did not write it: after a reboot it is empty until it is filled again."
+  fi
+  for n in BOT_TOKEN CHAT_ID; do
+    case " $ue_names" in
+      *" GUARDIAN_$n "* | *" WAECHTER_$n "*) ;;
+      *)
+        if [ -e "/usr/local/sbin/$NOTIFY_NAME-secrets-open" ]; then
+          echo "It lacks GUARDIAN_$n. Add it with $NOTIFY_NAME-secrets-open, then run choice 2 again."
+        else
+          echo "It lacks GUARDIAN_$n. Add it to $ue_env, then run choice 2 again."
+        fi
+        return 1 ;;
+    esac
+  done
+  if ! id "$NOTIFY_NAME" >/dev/null 2>&1; then
+    echo "There is no user $NOTIFY_NAME, which would have to read it."
+    return 1
+  fi
+  ask "Use it for these messages? [y/N] "
+  said_yes
+}
+
+# Asked before anything is made: may a sender and hook that differ be
+# overwritten? Sets ts_replace. 1: no.
+may_install() {
+  ts_replace=''
+  write_sender "$SENDER_TMP"
+  if is_out=$(sh "$SENDER_TMP" install "$NOTIFY_NAME" --check 2>&1); then is_rc=0; else is_rc=$?; fi
+  rm -f "$SENDER_TMP"
+  case $is_rc in
+    0) ;;
+    5)
+      printf '%s\n' "$is_out"
+      ask "Replace them? [y/N] "
+      said_yes || { echo "Telegram left as it is."; return 1; }
+      ts_replace=--replace ;;
+    *)
+      printf '%s\n' "$is_out" >&2
+      exit 1 ;;
+  esac
+}
+
+install_sender() {
+  write_sender "$SENDER_TMP"
+  if ! is_out=$(sh "$SENDER_TMP" install "$NOTIFY_NAME" ${ts_replace:+"$ts_replace"} 2>&1); then
+    rm -f "$SENDER_TMP"
+    printf '%s\n' "$is_out" >&2
+    exit 1
+  fi
+  rm -f "$SENDER_TMP"
+}
+
+notify_test() {
+  echo "Sending a test message ..."
+  if "$SENDER_BIN" test; then
+    ask "Did it arrive on your phone? [y/N] "
+    if said_yes; then
+      echo "Good."
+      return 0
+    fi
+    echo "Telegram accepted it, so token and server are right. The chat ID is the likely"
+    echo "cause: another chat wrote to this bot, or notifications are muted."
+  else
+    echo "The test did not go through (see above)."
+  fi
+  echo "Your app's secrets are installed and safe. To change the chat ID:"
+  if [ -e "/usr/local/sbin/$NOTIFY_NAME-secrets-open" ]; then
+    echo "  sudo $NOTIFY_NAME-secrets-open   choose a, name GUARDIAN_CHAT_ID"
+    echo "  (for the token: name GUARDIAN_BOT_TOKEN)"
+  else
+    echo "  change GUARDIAN_CHAT_ID in /run/$NOTIFY_NAME-secrets/.env"
+  fi
+  echo "then test again: sudo $SENDER_BIN test"
+}
+
+# Ctrl-C during the Telegram steps: give the terminal back, leave nothing half
+# made. A plaintext file in RAM is shredded by seal_values' own EXIT trap.
+tg_stopped() {
+  exec >&3 2>&3
+  stty "$TTY_SAVED" 2>/dev/null || true
+  rm -f "$SENDER_TMP"
+  TOKEN=''
+  if [ "$ts_made" -eq 1 ] && ! installed "$NOTIFY_NAME"; then userdel "$NOTIFY_NAME" 2>/dev/null || true; fi
+  echo
+  echo "Stopped. What was installed before stays. Add Telegram later: run the installer"
+  echo "again, choice 2."
+  exit 130
+}
+
+# May the notifier's account be used? 0 yes (it is there, made by this pipeline, or
+# not there at all). Else it says why.
+notifier_account_ok() {
+  write_sender "$SENDER_TMP"
+  if sh "$SENDER_TMP" account "$NOTIFY_NAME" >/dev/null 2>&1; then na_rc=0; else na_rc=$?; fi
+  rm -f "$SENDER_TMP"
+  if [ "$na_rc" -eq 2 ]; then
+    echo "A group called $NOTIFY_NAME exists already, so Telegram is left out. Remove or rename that group."
+    return 1
+  fi
+  if [ "$na_rc" -ne 0 ]; then
+    echo "\"$NOTIFY_NAME\" is an account that is in use here: the Telegram reports need an account of"
+    echo "that name, a system account without login, because it can read the bot token. Telegram is left"
+    echo "out. Rename that account, then run the installer again, choice 2."
+    return 1
+  fi
+}
+
+# telegram_setup FIRST_STEP TOTAL. The app's own secrets are installed already;
+# whatever happens here, they stay.
+telegram_setup() {
+  step "$1 of $2" "your Telegram bot"
+  echo "The reports are sent by a small separate app of this pipeline, called guardian. Its"
+  echo "name is also its user, and the bot token is kept in RAM like any secret."
+  # one fixed name, also the name of its user
+  ts_app=$APP ts_user=$APP_USER ts_made=0 NOTIFY_NAME=guardian
+  trap tg_stopped INT TERM HUP
+  if [ "$NOTIFY_NAME" = "$ts_app" ]; then
+    echo "Your app is called $NOTIFY_NAME, the name of the Telegram reports. Telegram is left out."
+    return 0
+  fi
+  notifier_account_ok || return 0
+  if [ "$NOTIFY_NAME" = "$ts_user" ]; then
+    echo "Your app runs as $NOTIFY_NAME, the account of the Telegram reports. Telegram is left out."
+    return 0
+  fi
+  ts_now=''
+  if [ -r "$SENDER_HOOK" ]; then ts_now=$(sed -n 's/.*--reuid=\([^ ]*\) .*/\1/p' "$SENDER_HOOK" | head -n 1); fi
+  if [ -n "$ts_now" ] && [ "$ts_now" != "$NOTIFY_NAME" ]; then
+    echo "Reports go to the notifier \"$ts_now\" at the moment."
+    ask "Point them to \"$NOTIFY_NAME\" instead? [y/N] "
+    said_yes || { echo "Telegram left as it is."; return 0; }
+  fi
+  for h in /etc/ram-only-secrets/drift.d/*; do
+    if [ -x "$h" ] && [ "$h" != /etc/ram-only-secrets/drift.d/50-telegram ]; then
+      ask "$h already gets the reports. A second sender means two messages. Continue? [y/N] "
+      said_yes || { echo "Telegram left as it is."; return 0; }
+    fi
+  done
+
+  if installed "$NOTIFY_NAME" || [ -e "/run/$NOTIFY_NAME-secrets" ]; then
+    if use_existing && may_install; then
+      install_sender
+      step "$(($1 + 1)) of $2" "your chat"
+      echo "Nothing to do: the instance has its chat already."
+      step "$(($1 + 2)) of $2" "test"
+      notify_test
+    fi
+    return 0
+  fi
+
+  may_install || return 0
+  if ! getent passwd "$NOTIFY_NAME" >/dev/null 2>&1; then
+    useradd --system --user-group --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin --comment 'ram-only-secrets notifier' "$NOTIFY_NAME"
+    ts_made=1
+  fi
+  write_sender "$SENDER_TMP"
+  chmod 755 "$SENDER_TMP"
+  if ! ask_bot "$(($1 + 1))" "$2"; then
+    rm -f "$SENDER_TMP"
+    TOKEN=
+    [ "$ts_made" -eq 0 ] || userdel "$NOTIFY_NAME"
+    echo "Telegram left out. Add it later: run the installer again, choice 2."
+    return 0
+  fi
+  rm -f "$SENDER_TMP"
+
+  APP=$NOTIFY_NAME APP_USER=$NOTIFY_NAME
+  if ! check_account; then
+    echo "Telegram left out. Your app's secrets are installed."
+    APP=$ts_app APP_USER=$ts_user
+    return 0
+  fi
+  echo
+  install_files
+  seal_values "GUARDIAN_BOT_TOKEN=$TOKEN" "GUARDIAN_CHAT_ID=$CHAT"
+  TOKEN=
+  # from here on there is a bundle to save: the caller reads its name
+  printf '%s' "$NOTIFY_NAME" > "$TG_STATE"
+  start_app
+  install_sender
+  step "$(($1 + 2)) of $2" "test"
+  notify_test
+}
+
+# 2: a failure in the Telegram steps must not end the script before the screen
+# that shows what to save, so they run in a subshell.
+run_telegram() { # FIRST_STEP TOTAL
+  rm -f "$TG_STATE"
+  # the subshell takes Ctrl-C itself; this shell stays, to show what was installed
+  trap ':' INT TERM HUP
+  set +e
+  (set -e; telegram_setup "$1" "$2")
+  rt_rc=$?
+  set -e
+  trap - INT TERM HUP
+  if [ -s "$TG_STATE" ]; then
+    NOTIFY_NAME=$(cat "$TG_STATE")
+    FINAL="$FINAL /etc/credstore.encrypted/$NOTIFY_NAME-env $NOTIFY_NAME $NOTIFY_NAME"
+  fi
+  rm -f "$TG_STATE"
+  if [ "$rt_rc" -eq 130 ]; then
+    RT_STOPPED=1
+  elif [ "$rt_rc" -ne 0 ]; then
+    echo
+    echo "The Telegram step failed (see above). What was installed before stays. Try again"
+    echo "later: run the installer again, choice 2."
+  fi
+}
+
+# --- New installation -------------------------------------------------------
+
+guide_new() {
+  # asked first, so that the steps can be numbered with their real total
+  echo
+  echo "If something changes your secrets unnoticed, where should I tell you?"
+  echo "  1) only in this server's log"
+  echo "  2) also on Telegram"
+  gn_telegram=0
+  while :; do
+    ask "Choice [1]: "
+    case $ANSWER in
+      '' | 1) break ;;
+      2) gn_telegram=1; break ;;
+      *) echo "Please type 1 or 2." ;;
+    esac
+  done
+  gn_total=3
+  if [ "$gn_telegram" -eq 1 ]; then
+    if telegram_tools; then gn_total=5; else gn_telegram=0; fi
+  fi
+  step "1 of $gn_total" "the app"
+  ask_account "" new
+  step "2 of $gn_total" "your secrets"
+  install_files
+  first_encrypt
+  [ "$gn_telegram" -eq 1 ] || step "3 of 3" "start and check"
+  try_start
+  gn_app=$APP
+  add_to_screen
+  if [ "$SA_RC" -ne 0 ]; then
+    final_screen
+    not_finished
+    exit 1
+  fi
+  if [ "$gn_telegram" -eq 1 ]; then run_telegram 3 5; fi
+  final_screen
+  remaining_steps "$gn_app"
+  if [ "$RT_STOPPED" -eq 1 ]; then not_finished; exit 130; fi
+}
+
+# --- Telegram, added later --------------------------------------------------
+
+guide_telegram() {
+  gt_any=0
+  for f in /usr/local/sbin/*-secrets-open; do
+    [ ! -e "$f" ] || gt_any=1
+  done
+  if [ "$gt_any" -eq 0 ]; then
+    echo "No app of this pipeline is installed here. Choose 1."
+    exit 1
+  fi
+  telegram_tools || exit 1
+  APP='' APP_USER=''
+  run_telegram 1 3
+  final_screen
+  if [ "$RT_STOPPED" -eq 1 ]; then not_finished; exit 130; fi
+}
+
+# --- Recovery from saved values ---------------------------------------------
+
+rec_cleanup() {
+  trap '' INT TERM HUP
+  stty "$TTY_SAVED" 2>/dev/null || true
+  PASTE=
+  for f in "$REC_DIR"/*; do
+    [ ! -f "$f" ] || shred -u "$f" 2>/dev/null || true
+  done
+  umount "$REC_DIR" 2>/dev/null || true
+  rmdir "$REC_DIR" 2>/dev/null || true
+  for f in $rec_staged; do rm -f "$f"; done
+}
+
+rec_stopped() {
+  trap '' INT TERM HUP
+  exec >&3 2>&3
+  echo
+  echo "Stopped. The key and the plain values are removed from RAM."
+  [ -z "$rec_written" ] || echo "Already written and installed:$rec_written"
+  if [ -n "$ri_current" ]; then
+    echo "Stopped while installing $ri_current."
+    APP=$ri_current
+    undo_install
+  elif [ -z "$rec_written" ]; then
+    echo "Nothing was written."
+  fi
+  exit 130
+}
+
+ask_key_and_mid() {
+  while :; do
+    paste_line "Step 1: paste the Secret Encrypting Key (not shown), then Enter: "
+    rm -f "$REC_DIR/key.saved"
+    key_decode "$PASTE" "$REC_DIR/key.saved" && break
+  done
+  PASTE=
+  while :; do
+    ask "Step 2: the old machine ID (32 letters and digits): "
+    if mid_ok "$ANSWER"; then break; fi
+    echo "A machine ID has 32 characters, 0-9 and a-f."
+  done
+  rm -f "$REC_DIR/mid"
+  printf '%s\n' "$ANSWER" > "$REC_DIR/mid"
+  chmod 444 "$REC_DIR/mid"
+}
+
+# The old server's key and machine ID, for this one command only: the machine ID
+# is laid over /etc/machine-id in a private mount namespace, and systemd is told
+# where the key is. This server's own two files stay as they are.
+old_decrypt() { # APP
+  rm -f "$REC_DIR/key" "$REC_DIR/plain"
+  cp "$REC_DIR/key.saved" "$REC_DIR/key"
+  chmod 400 "$REC_DIR/key"
+  # shellcheck disable=SC2016 # the inner shell expands these
+  unshare -m sh -c 'mount --bind "$1" /etc/machine-id && SYSTEMD_CREDENTIAL_SECRET="$2" exec systemd-creds decrypt --name="$3" "$4" "$5"' \
+    recover "$REC_DIR/mid" "$REC_DIR/key" "$1-env" "$REC_DIR/blob" "$REC_DIR/plain" 2> "$REC_DIR/err"
+}
+
+# One app: 0 its new bundle is staged; 1 skipped; 2 ask for the name again.
+recover_blob() {
+  while :; do
+    paste_line "  Paste the Credstore blob of $APP (not shown), then Enter (s skips this app): "
+    [ "$PASTE" != s ] || return 1
+    rm -f "$REC_DIR/blob"
+    blob_decode "$PASTE" "$REC_DIR/blob" || continue
+    PASTE=
+    case $(blob_kind "$REC_DIR/blob") in
+      tpm2 | host+tpm2)
+        echo "This blob is locked to the old server's TPM2 chip. It cannot be recovered on"
+        echo "another server. Make a new installation and type your values in."
+        return 1 ;;
+      null)
+        echo "This blob was encrypted with an empty key: anyone who has it can read it."
+        echo "Change these secrets at their source." ;;
+    esac
+    # a notifier saved before it was called guardian was made for the name waechter
+    if old_decrypt "$APP" || { [ "$APP" = guardian ] && old_decrypt waechter; }; then
+      if [ ! -s "$REC_DIR/plain" ]; then
+        echo "Nothing came out of this blob. Nothing was written."
+        return 1
+      fi
+      rb_new=/etc/credstore.encrypted/.$APP-env.new
+      rm -f "$rb_new"
+      rec_staged="$rec_staged $rb_new"
+      (umask 077; creds_encrypt "$APP-env" "$REC_DIR/plain" "$rb_new")
+      if ! systemd-creds decrypt --name="$APP-env" "$rb_new" - | cmp -s - "$REC_DIR/plain"; then
+        echo "The new bundle does not give back the same values. Nothing was written." >&2
+        return 1
+      fi
+      shred -u "$REC_DIR/plain"
+      echo "  OK: $APP's blob opens with this key and machine ID."
+      return 0
+    fi
+    if explain_decrypt "$APP" "$REC_DIR/err" "$REC_DIR/key"; then rc=0; else rc=$?; fi
+    case $rc in
+      10) ask_key_and_mid ;;
+      12) return 2 ;;
+      14) return 1 ;;
+    esac
+  done
+}
+
+# What an install writes besides the bundle, so that a failed one can put an
+# app's own files back.
+app_files() {
+  for f in "/usr/local/sbin/${APP}-secrets-guard" "/usr/local/sbin/${APP}-secrets-open" \
+    "/usr/local/sbin/${APP}-secrets-commit" "/usr/local/sbin/${APP}-secrets-drift" "/usr/local/sbin/${APP}-secrets-menu" \
+    "/etc/systemd/system/${APP}-secrets.service" "/etc/systemd/system/${APP}-secrets-drift.service" \
+    "/etc/systemd/system/${APP}-secrets-drift.path" "/etc/systemd/system/${APP}-secrets-drift.timer"; do
+    "$1" "$f"
+  done
+}
+keep_file() { [ ! -e "$1" ] || cp -p "$1" "$ri_files/${1##*/}"; }
+put_back() { [ ! -e "$ri_files/${1##*/}" ] || cp -p "$ri_files/${1##*/}" "$1" || ri_bad="$ri_bad $1"; }
+
+# After a failed or stopped install: an app that was here before gets its bundle,
+# unit and helpers back; a new one loses the bundle that was never proven.
+undo_install() {
+  set +e # one file that cannot be written back must not stop the others
+  if [ -n "$ri_old" ] && [ -e "$ri_old" ]; then mv -f "$ri_old" "$ri_bundle"; fi
+  if [ -n "$ri_files" ]; then
+    ri_bad=''
+    app_files put_back
+    systemctl daemon-reload
+    systemctl restart "${APP}-secrets.service"
+    if [ -z "$ri_bad" ]; then
+      rm -rf "$ri_files"
+      echo "$APP has its former bundle, unit and helper scripts again."
+    else
+      echo "$APP has its former bundle again, but these could not be put back:$ri_bad"
+      echo "Their former copies are in $ri_files."
+    fi
+  elif [ -n "$ri_new" ]; then
+    rm -f "$ri_bundle"
+    systemctl disable --now "${APP}-secrets.service" "${APP}-secrets-drift.path" "${APP}-secrets-drift.timer" 2>/dev/null || true
+    echo "No bundle is left for $APP; its unit and helper scripts are written but switched off."
+  fi
+}
+
+# install one recovered app and prove it; runs in a subshell of guide_recover
+recover_install() { # APP APP_USER
+  APP=$1 APP_USER=$2
+  ri_old='' ri_files='' ri_new=''
+  ri_current=$APP
+  trap rec_stopped INT TERM HUP
+  # any failure from here on, also one that set -e ends the subshell for
+  trap 'ri_rc=$?; if [ "$ri_rc" -ne 0 ] && [ "$ri_rc" -ne 130 ]; then undo_install; fi' EXIT
+  check_account || return 1
+  echo
+  echo "Installing $APP ..."
+  ri_bundle=/etc/credstore.encrypted/$APP-env
+  if [ -e "$ri_bundle" ]; then
+    ri_files=$(mktemp -d /run/ros-rec-files.XXXXXX)
+    app_files keep_file
+  fi
+  install_files
+  if [ -e "$ri_bundle" ]; then
+    ri_old=$ri_bundle.old
+    mv -f "$ri_bundle" "$ri_old"
+  fi
+  mv "/etc/credstore.encrypted/.$APP-env.new" "$ri_bundle"
+  ri_new=1
+  if (start_app) && systemctl restart "${APP}-secrets.service" &&
+     systemd-creds decrypt --name="${APP}-env" "$ri_bundle" - | cmp -s - "/run/${APP}-secrets/.env"; then
+    if [ -n "$ri_old" ]; then
+      rm -f "$ri_old"
+      echo "The new bundle works, so the old one is removed."
+    fi
+    [ -z "$ri_files" ] || rm -rf "$ri_files"
+    return 0
+  fi
+  echo "$APP did not start with the recovered bundle." >&2
+  return 1
+}
+
+# One app of the list (APP and APP_USER are set). 1: ask for the app again.
+rec_one() {
+  case " $rec_list " in
+    *" $APP:"*) echo "  $APP is in the list already."; return 1 ;;
+  esac
+  if installed "$APP"; then
+    ask "  This server already has secrets for $APP. Replace them? [y/N] "
+  else
+    ANSWER=y
+  fi
+  if said_yes; then
+    if recover_blob; then ro_rc=0; else ro_rc=$?; fi
+    case $ro_rc in
+      0) rec_list="$rec_list $APP:$APP_USER" ;;
+      1) rec_skipped="$rec_skipped $APP" ;;
+      2) return 1 ;;
+    esac
+  else
+    rec_skipped="$rec_skipped $APP"
+  fi
+}
+
+# The new server cannot know whether the old one sent Telegram reports, so it asks.
+# The reports are an app of their own: its blob comes first. 0: asked (and maybe
+# listed); the installs and the sender come later.
+rec_telegram() {
+  echo
+  ask "Did your old server send Telegram reports? [y/N] "
+  said_yes || return 0
+  telegram_tools || return 0
+  NOTIFY_NAME=guardian
+  notifier_account_ok || return 0
+  APP=$NOTIFY_NAME APP_USER=$NOTIFY_NAME
+  echo "The reports are an app of their own, called $NOTIFY_NAME. Its secrets are the bot token"
+  echo "and the chat ID."
+  if ! rec_one; then
+    echo "That blob is not the one of $NOTIFY_NAME. Telegram is left out; add it later with choice 2."
+  fi
+}
+
+# After the notifier's secrets are back: its sender and hook, then a test message.
+rec_notifier_on() {
+  rn_env=/run/$NOTIFY_NAME-secrets/.env
+  # the names of this version, or those of a blob saved before the rename
+  if ! grep -q -e '^GUARDIAN_BOT_TOKEN=.' -e '^WAECHTER_BOT_TOKEN=.' "$rn_env" 2>/dev/null ||
+     ! grep -q -e '^GUARDIAN_CHAT_ID=.' -e '^WAECHTER_CHAT_ID=.' "$rn_env" 2>/dev/null; then
+    echo
+    echo "The secrets of $NOTIFY_NAME have no bot token or no chat ID, so the reports stay off."
+    echo "Change them with sudo $NOTIFY_NAME-secrets-open, then run the installer again, choice 2."
+    return 0
+  fi
+  echo
+  echo "Turning on the Telegram reports ..."
+  trap ':' INT TERM HUP
+  set +e
+  (set -e; ts_replace=''; if may_install; then install_sender; notify_test; fi)
+  rn_rc=$?
+  set -e
+  trap rec_stopped INT TERM HUP
+  if [ "$rn_rc" -eq 130 ]; then
+    echo
+    echo "Stopped. The reports are not on. Turn them on with the installer, choice 2."
+  elif [ "$rn_rc" -ne 0 ]; then
+    echo "The Telegram reports could not be turned on (see above). Run the installer again, choice 2."
+  fi
+}
+
+guide_recover() {
+  for t in unshare mount stty cmp; do
+    command -v "$t" >/dev/null 2>&1 || { echo "MISSING: $t. Nothing has been changed yet." >&2; exit 1; }
+  done
+  echo
+  echo "Recovery writes your secrets for THIS server. This server keeps its own machine ID"
+  echo "and its own key. Nothing on the old server is needed. Hooks and other settings of"
+  echo "the old server do not come back."
+  echo "It uses a systemd setting that is not documented (SYSTEMD_CREDENTIAL_SECRET). If it"
+  echo "ever stops working, there is the manual way, in DISASTER-RECOVERY.md."
+  echo
+  ask "Do you have the Secret Encrypting Key and the machine ID? [y/N] "
+  if ! said_yes; then
+    echo "Then recovery cannot work. If you have your plain KEY=value lines, make a new"
+    echo "installation (choice 1) and type them in."
+    exit 1
+  fi
+  rec_staged='' rec_written='' rec_list='' rec_skipped='' ri_current='' ri_old='' ri_bundle=''
+  if [ -e "/proc/$$/coredump_filter" ]; then echo 0 > "/proc/$$/coredump_filter"; fi
+  trap rec_cleanup EXIT
+  trap rec_stopped INT TERM HUP
+  if ! ros_mount_secrets_dir "$REC_DIR"; then
+    echo "Could not prepare $REC_DIR in RAM. Nothing was written." >&2
+    exit 1
+  fi
+  install -d -m 0700 "$REC_DIR"
+  install -d -m 0755 /etc/credstore.encrypted
+  umask_was=$(umask)
+  umask 077
+  ask_key_and_mid
+  rec_telegram
+  n=1
+  while :; do
+    echo
+    echo "App $n"
+    ask_account "  "
+    rec_one || continue
+    ask "Another app? [y/N] "
+    said_yes || break
+    n=$((n + 1))
+  done
+  for f in key key.saved mid blob err; do
+    [ ! -f "$REC_DIR/$f" ] || shred -u "$REC_DIR/$f"
+  done
+  umask "$umask_was"
+  [ -z "$rec_skipped" ] || echo "Skipped, nothing written for:$rec_skipped"
+  if [ -z "$rec_list" ]; then
+    echo "Nothing to recover. Nothing was written."
+    return 0
+  fi
+  rec_failed='' rec_apps=''
+  for e in $rec_list; do
+    rec_made_user=0
+    if [ "${e%:*}" = guardian ] && ! getent passwd guardian >/dev/null 2>&1; then
+      useradd --system --user-group --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin --comment 'ram-only-secrets notifier' guardian
+      rec_made_user=1
+    fi
+    trap 'exit 130' INT TERM HUP
+    set +e
+    (set -e; recover_install "${e%:*}" "${e#*:}")
+    ri_rc=$?
+    set -e
+    trap rec_stopped INT TERM HUP
+    [ "$ri_rc" -ne 130 ] || exit 130
+    if [ "$ri_rc" -eq 0 ]; then
+      APP=${e%:*} APP_USER=${e#*:}
+      rec_written="$rec_written $APP"
+      add_to_screen
+      # the notifier is labelled as one and needs no symlink
+      [ "$APP" = guardian ] || rec_apps="$rec_apps $APP"
+    else
+      rec_failed="$rec_failed ${e%:*}"
+      if [ "${e%:*}" = guardian ] && [ "$rec_made_user" -eq 1 ] && [ ! -e /etc/credstore.encrypted/guardian-env ]; then
+        userdel guardian 2>/dev/null || true
+      fi
+    fi
+  done
+  if [ -n "$rec_failed" ]; then
+    echo
+    echo "Not installed:$rec_failed (see above). Run the recovery again for these."
+  fi
+  case " $rec_written " in
+    *" guardian "*) NOTIFY_NAME=guardian; rec_notifier_on ;;
+    *)
+      if [ -n "$rec_written" ] && [ ! -e "$SENDER_BIN" ]; then
+        NOTIFY_NAME=''
+        echo
+        echo "The Telegram reports are off here. To turn them on: run the installer again, choice 2."
+      fi ;;
+  esac
+  SB_RECOVERED=1
+  final_screen
+  # shellcheck disable=SC2086
+  remaining_steps $rec_apps
+  if [ -n "$rec_failed" ]; then not_finished; exit 1; fi
+}
+
+guide() {
+  # the stop handlers print here: Ctrl-C can arrive while output goes to a file
+  exec 3>&1
+  # no "Created symlink" and other notices from systemd between the steps; its
+  # warnings and errors still show
+  export SYSTEMD_LOG_LEVEL=warning
+  echo
+  echo "What do you want to do?"
+  echo "  1) Install secrets for an app on this server (new installation)"
+  echo "  2) Add Telegram reports to an installation that already exists"
+  echo "  3) Recover from saved values (this is a new server)"
+  while :; do
+    ask "Choice [1]: "
+    case $ANSWER in
+      '' | 1) guide_new; return ;;
+      2) guide_telegram; return ;;
+      3) guide_recover; return ;;
+      *) echo "Please type 1, 2 or 3." ;;
+    esac
+  done
+}
+if [ "$GUIDE" -eq 1 ]; then
+  guide
+else
+  echo
+  echo "== One-time setup =="
+  install_files
+  first_encrypt
+  try_start
+  save_block "/etc/credstore.encrypted/${APP}-env" "$APP" "$APP_USER"
+  [ "$SA_RC" -ne 0 ] || remaining_steps "$APP"
+  if [ "$SA_RC" -ne 0 ]; then
+    not_finished
+    exit 1
+  fi
+fi
 
 # --- Self-delete, unless this is a kept git checkout (Section 7.4) ---
 if git -C "$(dirname "$SELF")" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
   echo
-  echo "This script is inside a git work tree -- leaving it in place, per"
-  echo "Section 7.4 (keep it in your config repo for future reproducibility)."
+  echo "This script is inside a git work tree -- leaving it in place (keep it in your"
+  echo "config repo, to set up another server the same way)."
 else
   echo
-  echo "Not inside a git repo -- removing this script now (Section 5.0)."
-  echo "The boot service and both helper scripts also check for a stray copy"
-  echo "at /root/ram-only-secrets-install.sh as a backstop, in case this line"
-  echo "is ever skipped (e.g. the process is killed before reaching it)."
   rm -f -- "$SELF"
+  echo "This installer has removed itself."
 fi
+not_finished

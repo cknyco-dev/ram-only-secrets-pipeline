@@ -1,8 +1,51 @@
 ## 8. Disaster recovery — rebuilding on a different server
 
-Two paths, depending on whether you saved the Secret Encrypting Key and the
+Two paths (8.0 and 8.2 are the same path), depending on whether you saved the Secret Encrypting Key and the
 machine ID (Section 7.5). Don't mix them. If the old server had a TPM2 chip,
 only 8.1 works.
+
+### 8.0 With the key — let the installer do it (start here)
+
+You need the three saved values: the Secret Encrypting Key, the machine ID, and
+one Credstore blob (base64) for each app. The new server keeps its **own**
+machine ID and its own key, needs no reboot, and secrets it already holds stay
+readable.
+
+1. Create each app's user on the new server, as before.
+2. Download the installer and run it without arguments:
+   ```bash
+   curl -O https://raw.githubusercontent.com/cknyco-dev/ram-only-secrets-pipeline/main/ram-only-secrets-install.sh
+   ```
+   ```bash
+   chmod +x ram-only-secrets-install.sh && sudo ./ram-only-secrets-install.sh
+   ```
+3. Choose **3**. Paste the key (it is not shown) and type the old machine ID. It
+   then asks **"Did your old server send Telegram reports?"** If yes, paste the
+   blob of the reports (its name is `guardian`). Then, for each app, its name, its
+   user and its blob. Each value is checked as you go, and it says which one is
+   wrong.
+4. Save what the last screen shows: the key, the machine ID and every blob are
+   **new** for this server. Keep the old entries until the old server is gone.
+
+**Telegram reports** ([Section 10](NOTIFICATIONS.md)): the new server cannot
+know whether the old one sent them, so it asks. With a yes and the blob of
+`guardian`, it makes the account, brings back the bot token and the chat ID,
+installs the sender and the drift hook, and sends a test message. Without it,
+reports go to the journal only; turn them on later with choice **2**. A blob
+saved before the reports were called `guardian` is accepted too.
+
+If the server already has secrets for an app, it asks first, and it removes the
+old bundle only after the new one has started. If an app does not start, it gets
+its former bundle, unit and helper scripts back, and the other apps go on. Hooks and other settings of the
+old server do not come back. A blob from a server with a TPM2 chip cannot be
+recovered anywhere else: use 8.1.
+
+**What this relies on.** For one command, the installer lays the old machine ID
+over `/etc/machine-id` in a private mount namespace and points systemd at the
+saved key with `SYSTEMD_CREDENTIAL_SECRET`. That variable is in systemd's code
+(`src/shared/creds-util.c`, checked in 250 to 259) but in **no documentation**,
+so a later systemd could drop it. Recovery then fails without changing anything,
+and 8.2 is the way that uses only documented commands.
 
 ### 8.1 Without the key — type the values in again
 
@@ -19,7 +62,9 @@ only 8.1 works.
 5. Point the application at the new host as normal for its own deployment
    process — outside the scope of this document.
 
-### 8.2 With the key — the saved blob, key and machine ID
+### 8.2 With the key — by hand
+
+Use this if 8.0 does not work on your systemd.
 
 For a blob from a server without a TPM2 chip (Section 7.5). You need the three
 saved values: the Secret Encrypting Key, the Credstore blob (base64) and the

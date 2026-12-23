@@ -90,8 +90,9 @@ your password manager (Section 7.1).
 The **Secret Encrypting Key** is `/var/lib/systemd/credential.secret`, the
 host's own key that `systemd-creds` encrypts with. There is one per server,
 the same for every app on it, and it does not change on its own. The
-installer's last screen offers to show it, and step 7b of Section 5.2 prints
-it by hand. Save it, or decide not to.
+installer's last screen shows it and asks you to paste it back, and step 7b of
+Section 5.2 prints it by hand. Without it no recovery on another server is
+possible, so save it.
 
 **What it is good for.** With the key, the Credstore blob and the server's
 machine ID you open every secret on a new server, without typing the values in

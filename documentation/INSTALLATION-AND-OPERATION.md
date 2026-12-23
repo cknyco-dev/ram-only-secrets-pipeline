@@ -11,6 +11,13 @@ your app name/user/UID
 substituted in automatically — and stops only for the one step that has
 to stay interactive: filling in your actual secret values in `nano`.
 
+**Without arguments it is a guide** (`sudo ./ram-only-secrets-install.sh`). It
+asks what to do: a new installation (app, user, and whether drift reports go to
+Telegram as well, [Section 10](NOTIFICATIONS.md)), Telegram reports for a host
+that is already set up, or recovery from saved values on a new server
+([Section 8.0](DISASTER-RECOVERY.md)). With the app and its user as arguments it
+installs that one app without the questions:
+
 ```bash
 chmod +x ram-only-secrets-install.sh
 sudo ./ram-only-secrets-install.sh YOUR_APP YOUR_APP_USER
@@ -68,46 +75,51 @@ Your plain KEY=value lines always work, on any server: keep them too.
 
 1) Secret Encrypting Key -- one per server, the same for every app on it,
    never changes by itself
-   Show the key? It stays in the scrollback. Type y and Enter (anything else skips): y
-   checksum, only for checking (do not save this instead of the key):
-   5cfe9536294d4fe92f5a6a138772f6274aeaa5fbed5571d9b7418e43646158d1
+   Without it, no saved blob opens on a new server: you would have to type every
+   value in again.
+   It will be visible on this screen.
    SAVE THIS LINE, the Secret Encrypting Key:
 TUFERS1VUC1LRVktbm90LWEtcmVhbC1ob3N0LXNlY3JldA==
+   Copy it from your password manager and paste it here:
+   Correct.
 
-2) Credstore blob (base64) -- changes with every commit
-   checksum, only for checking (do not save this instead of the blob):
-   c2b01cb2012ce705214230565759952f6b05e369b8c5ff2b8bbc4d0fef6742d7
+2) Credstore blob (base64) -- changes every time you save a change
+
    SAVE THIS LINE, the Credstore blob of myapp:
 V2h4cWh0K2RRSmF4MWFaZUNHTHhtbTFoWkdVdGRYQWdZMmx3YUdWeWRHVjRkQT09
+   Copy it from your password manager and paste it here (Enter skips):
+   Correct.
 
 3) Machine ID -- SAVE THIS LINE, a restored key is accepted only with it:
 0123456789abcdef0123456789abcdef
+   Copy it from your password manager and paste it here:
+   Correct.
 
-4) To change the values later:
+4) To change a value later, or to check or see these again:
    sudo myapp-secrets-open
-   (then run the editor command it prints)
-   sudo myapp-secrets-commit
 
-5) Check what you saved: run this line, paste ONE saved value, press Enter.
-   It says which value it is, or NO MATCH.
-sudo bash -c 'read -ers -p "Paste ONE saved value, then Enter: " V; echo; S=$(printf %s "$V" | base64 -d 2>/dev/null | sha256sum); unset V; for f in /var/lib/systemd/credential.secret /etc/credstore.encrypted/*-env; do [ -r "$f" ] && [ "$(sha256sum < "$f")" = "$S" ] || continue; case $f in *.secret) echo "MATCH: your Secret Encrypting Key";; *) a=${f##*/}; echo "MATCH: the Credstore blob of ${a%-env}";; esac; exit; done; echo "NO MATCH: save it again"'
-
-To restore on a new server (app myapp, user myuser), Section 8 of:
+To restore myapp (user myuser) on a new server, read:
    https://github.com/cknyco-dev/ram-only-secrets-pipeline/blob/main/documentation/DISASTER-RECOVERY.md
 ==========================================================================
-Have you saved them in your password manager? [y/N] y
-Good.
-Then clear the screen and the scrollback (not every terminal honors this):
-  printf '\033[H\033[2J\033[3J'
+Your values are still visible above.
+Save all three now, if you haven't yet.
+
+Then press Enter. This window will be cleared, so nobody can read them.
 ```
 <!-- final-screen: end -->
 
-Type `y` to see the Secret Encrypting Key (it then stands in your
-terminal's scrollback); anything else skips it, and it is never shown when the
-output goes into a pipe or a file. Check what you saved with the line under 5)
-(Section 6). Save all of it in your
-password manager (Section 7.2), then clear the screen and the scrollback with
-the line it prints.
+The installer asks you to paste each value back from your password manager, so
+a missing or wrong copy shows at once. For the key and the machine ID an empty
+line does not skip: without them no recovery is possible. For the blob, Enter skips.
+On the first app of a server it shows the Secret Encrypting Key: there is no "later", because without
+it no recovery on another server is possible. When another app has secrets
+already, it asks for your saved key first and shows it only if you have none.
+The key is never shown when the output goes into a pipe or a file. A key that
+was not pasted back stays marked (a checksum, never the key) and every
+`sudo YOUR_APP-secrets-open` reminds you, until you paste it back once.
+At the end it asks you to save everything, then clears the screen and its
+scroll-back. If something was not confirmed, the last line says **NOT FINISHED**. To check or
+see the values again: `sudo YOUR_APP-secrets-open`, choice c or d (Section 6).
 
 ### 5.1 Prerequisites
 
@@ -224,6 +236,14 @@ chmod 750 /usr/local/sbin/YOUR_APP-secrets-guard /usr/local/sbin/YOUR_APP-secret
 # Then run the same check the installer runs first:
 /usr/local/sbin/YOUR_APP-secrets-guard check
 # expect: "... swap check passed: ...". A refusal names what to fix.
+
+# The dialog of YOUR_APP-secrets-open (Section 4.4): two blocks of the
+# installer plus one call.
+{ printf '#!/bin/sh\nset -eu\nAPP=YOUR_APP\n'
+  sed -n '/^# --- values lib begin ---$/,/^# --- values lib end ---$/p' ram-only-secrets-install.sh
+  sed -n '/^# --- menu lib begin ---$/,/^# --- menu lib end ---$/p' ram-only-secrets-install.sh
+  printf 'menu_main\n'; } > /usr/local/sbin/YOUR_APP-secrets-menu
+chmod 750 /usr/local/sbin/YOUR_APP-secrets-menu
 
 # 2. Install the systemd unit from Section 4.2, the drift check's three
 #    units from Section 4.6, and the (empty) directories for the hooks of
@@ -352,33 +372,36 @@ so there is exactly one code path that produces the blob.
 
 ```bash
 sudo YOUR_APP-secrets-open
-sudo sh -c 'echo 0 > /proc/$$/coredump_filter && exec nano /run/YOUR_APP-secrets-edit/env.edit'
-# add, change, or remove a KEY=value line, save, exit nano
-sudo YOUR_APP-secrets-commit
 ```
 
-`YOUR_APP-secrets-open` prints that editor line too. Keep the single
-quotes: `$$` has to be the PID of the new `sh`, whose core dump filter
-`nano` then inherits (Section 4.4). If `YOUR_APP-secrets-commit` refuses,
-the edit copy stays where it is, on its `noswap` tmpfs, and the script
-says so; fix what it names and run it again, or discard the edit with
-`shred -u`.
+It asks what you want: add or change a secret, remove one, check a saved
+value, show what to save, or open everything in the editor. Values are not
+shown while you type them. When you exit, it lists what changed and asks
+whether to save.
 
-The edit copy starts from the blob, not from the running `.env`. If the
-running `.env` was changed since the last commit (an application writing
-its own settings through its symlink, for example), `YOUR_APP-secrets-open`
-lists the names that differ, never the values, and appends the running
-`.env`'s lines below a marker line at the end of the edit copy. Move a
-line above the marker to keep it; `YOUR_APP-secrets-commit` drops
-everything from the marker down (Section 4.4).
+**Save** commits all changes at once, restarts the secrets unit, shows the new
+Credstore blob and asks you to paste it back from your password manager.
+Restart your app afterwards, unless a commit hook does it for you.
 
-You don't have to wait for your next edit to learn about such a change:
+If the running `.env` was changed since the last commit (an application writing
+its own settings through its symlink, for example), the names that differ are
+listed first, never the values: **k) Keep** saves the change with your secrets,
+**u) Undo** goes back to your saved secrets, **l) Look** opens the editor with
+the running lines below a marker line. Move a line above the marker to keep it.
+
+You don't have to wait for your next change to learn about such a difference:
 the drift check (Section 4.6) reports it by name within seconds, in the
 journal (`journalctl -u YOUR_APP-secrets-drift`) and through any hook in
 `/etc/ram-only-secrets/drift.d/`. To deal with a report, run
-`YOUR_APP-secrets-open` as above, decide which listed lines to keep, and
-commit. The commit rewrites the running `.env` from the new blob, and the
-check reports once that both match again.
+`sudo YOUR_APP-secrets-open`.
+
+From a script, without a terminal, `YOUR_APP-secrets-open` prints the command
+that starts `nano` on the edit copy, and `YOUR_APP-secrets-commit` saves it.
+The edit copy starts from the blob, not from the running `.env`, and
+everything from the marker line down is left out. If
+`YOUR_APP-secrets-commit` refuses, the edit copy stays where it is, on its
+`noswap` tmpfs, and the script says so; fix what it names and run it again, or
+delete the edit with `shred -u`.
 
 `YOUR_APP-secrets-commit`'s own output ends with the fresh checksum and the
 fresh Credstore blob (base64) — that output *is* the next step: copy it into your

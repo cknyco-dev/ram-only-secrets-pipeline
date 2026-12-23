@@ -55,6 +55,8 @@ Generic and app-agnostic — drop it in front of any app that reads a
   watcher reports which names now differ from the encrypted bundle, by
   name only, never a value, in the journal and through your own hooks
   ([`documentation/COMPONENTS.md` §4.6](documentation/COMPONENTS.md#46-the-drift-check-noticing-what-changed-the-running-env)).
+  By default the reports go to the server's log; Telegram messages are
+  optional ([`documentation/NOTIFICATIONS.md`](documentation/NOTIFICATIONS.md), Section 10).
 - **Shell-history and scrollback leak protection built in** — every step
   that touches real secret values is designed so nothing lands in
   `.bash_history`/`.zsh_history`, with explicit history-clear prompts
@@ -179,8 +181,14 @@ continuing. Run it interactively, not piped through `curl | sh`:
 ```bash
 curl -O https://raw.githubusercontent.com/cknyco-dev/ram-only-secrets-pipeline/main/ram-only-secrets-install.sh
 chmod +x ram-only-secrets-install.sh
-sudo ./ram-only-secrets-install.sh YOUR_APP YOUR_APP_USER
+sudo ./ram-only-secrets-install.sh
 ```
+
+Without arguments it is a guide with three choices: a **new installation** (it
+also asks whether drift reports should reach you on Telegram), **Telegram for a
+host that is already set up**, or **recovery** on a new server from the values
+you saved. With `YOUR_APP YOUR_APP_USER` as arguments it installs that one app
+without the questions.
 
 **Manual path** — every step the installer automates, explained and
 runnable by hand, in
@@ -196,22 +204,23 @@ exactly one code path that produces the blob:
 
 ```bash
 sudo YOUR_APP-secrets-open
-sudo sh -c 'echo 0 > /proc/$$/coredump_filter && exec nano /run/YOUR_APP-secrets-edit/env.edit'
-# add, change, or remove a KEY=value line, save, exit nano
-sudo YOUR_APP-secrets-commit
 ```
 
-The edit copy starts from the encrypted bundle, not from the running
-`.env`; whatever an application wrote into the running `.env` since the
-last commit is listed by name and placed below a marker line, and only
-what you move above that line gets committed. The edit copy lives on its
-own `noswap` tmpfs, and the `sh -c` wrapper keeps `nano`'s memory out of
-core dumps; keep the single quotes, so that `$$` is the new shell's PID
-and not your own
+It asks what you want: add or change a secret, remove one, check a saved
+value, show what to save, or open everything in the editor. Values are not
+shown while you type them. When you exit, it lists what changed and asks
+whether to save.
+
+From a script, without a terminal, `YOUR_APP-secrets-open` prints the editor
+command for the edit copy and `YOUR_APP-secrets-commit` saves it.
+
+If something wrote into the running `.env` since the last save, the names are
+listed first and you choose: keep it, undo it, or look. While you change
+something, the plaintext is on its own `noswap` tmpfs and in no core dump
 ([`documentation/COMPONENTS.md` §4.4](documentation/COMPONENTS.md#44-the-helper-scripts--the-actual-files-not-just-a-description)).
 
-`YOUR_APP-secrets-commit` ends by printing a fresh checksum and base64
-blob — copy that into your password manager immediately. See
+Saving shows the new Credstore blob (base64) — copy that into your password
+manager immediately. See
 [`documentation/INSTALLATION-AND-OPERATION.md`](documentation/INSTALLATION-AND-OPERATION.md#53-day-to-day-operation)
 for the full explanation of why it's structured this way.
 
@@ -244,12 +253,12 @@ at every start. After a commit, a small hook in
 >   opens only on the server that made it.
 > - **The Secret Encrypting Key** and the server's **machine ID**, once. With
 >   them and the blob you open every secret on a new server without typing the
->   values again. Key and blob together decrypt everything, so keep them in the
->   password manager, never in a repository. You may skip the key. On a server
+>   values again (the installer's choice 3). Key and blob together decrypt
+>   everything, so keep them in the password manager, never in a repository. You may skip the key. On a server
 >   with a TPM2 chip this path does not exist
 >   ([`BACKUP.md` §7.5](documentation/BACKUP.md#75-the-secret-encrypting-key-saving-it-or-not)).
-> - **The two commands** to change values later: `sudo YOUR_APP-secrets-open`,
->   then `sudo YOUR_APP-secrets-commit`.
+> - **The one command** to change values later, and to check or see what you
+>   saved: `sudo YOUR_APP-secrets-open`.
 
 This pipeline gets secrets off disk; backing them up is a separate,
 explicit responsibility — nothing here does it for you automatically.
@@ -272,6 +281,7 @@ explicit responsibility — nothing here does it for you automatically.
 | [`documentation/COMPONENTS.md`](documentation/COMPONENTS.md) | The encrypted bundle, the decrypt-at-boot unit, the env-file symlink, the two helper scripts, and the swap guard (full source) |
 | [`documentation/INSTALLATION-AND-OPERATION.md`](documentation/INSTALLATION-AND-OPERATION.md) | Prerequisites, one-time setup (manual and via the installer), and day-to-day secret rotation |
 | [`documentation/CONTAINERS.md`](documentation/CONTAINERS.md) | Docker and Podman: where each way of handing over a value ends up, a check to run yourself, the start script, the commit hook, limits, migration |
+| [`documentation/NOTIFICATIONS.md`](documentation/NOTIFICATIONS.md) | Drift reports: the server's log (default) or Telegram, setup, test, change, remove, troubleshooting |
 | [`documentation/VERIFYING-SAVED-BACKUP.md`](documentation/VERIFYING-SAVED-BACKUP.md) | Proving a saved backup is actually correct |
 | [`documentation/BACKUP.md`](documentation/BACKUP.md) | Password manager choice, what to store and when, saving the Secret Encrypting Key |
 | [`documentation/DISASTER-RECOVERY.md`](documentation/DISASTER-RECOVERY.md) | Rebuilding on a different server |
@@ -293,6 +303,8 @@ Read them in the order listed on a first pass — each assumes the last.
 │   ├── with-secrets.sh
 │   ├── compose.example.yml
 │   └── restart-container.hook
+├── notify/
+│   └── telegram.sh
 ├── tests/
 │   ├── run.sh
 │   └── docker.sh
@@ -306,6 +318,7 @@ Read them in the order listed on a first pass — each assumes the last.
     ├── COMPONENTS.md
     ├── INSTALLATION-AND-OPERATION.md
     ├── CONTAINERS.md
+    ├── NOTIFICATIONS.md
     ├── VERIFYING-SAVED-BACKUP.md
     ├── BACKUP.md
     └── DISASTER-RECOVERY.md
