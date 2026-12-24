@@ -1,30 +1,32 @@
 ## 6. Verifying a saved backup is actually correct
 
-### Check any saved value with one line
+### The installer asks you at once
 
-Run this on the server, paste **one** saved value and press Enter. It says
-whether it is the Secret Encrypting Key, the Credstore blob of which app, or
-neither:
+Right after it shows a value, the installer asks you to paste it back from your
+password manager, and says whether it is correct.
+
+### Later: one command
 
 ```bash
-sudo bash -c 'read -ers -p "Paste ONE saved value, then Enter: " V; echo; S=$(printf %s "$V" | base64 -d 2>/dev/null | sha256sum); unset V; for f in /var/lib/systemd/credential.secret /etc/credstore.encrypted/*-env; do [ -r "$f" ] && [ "$(sha256sum < "$f")" = "$S" ] || continue; case $f in *.secret) echo "MATCH: your Secret Encrypting Key";; *) a=${f##*/}; echo "MATCH: the Credstore blob of ${a%-env}";; esac; exit; done; echo "NO MATCH: save it again"'
+sudo YOUR_APP-secrets-open
 ```
 
-The value is read by `read`: it is in no shell history, in no argument list and
-in no file. Use exactly this line for long values: a normal prompt
-(`read -rs`, `cat`) cuts a pasted line at 4095 characters, and the key is 5484,
-so it would report a mismatch for a good copy. Compare the machine ID by eye
-with `cat /etc/machine-id`.
-
-A **checksum** is not a saved value. The screen shows one for the key and one
-for the blob; each belongs to its own line. Comparing the blob's checksum with
-your stored key proves nothing about the key.
+Choose **c** to check a value you paste (a saved secret, the Secret Encrypting
+Key, a Credstore blob or the machine ID), or **d** to show key, blob and
+machine ID again. A pasted value is not shown and is in no shell history or
+argument list, and it may be as long as the key (5484 characters; a normal
+prompt cuts at 4095). A checksum is not a saved value: the command says so if
+you paste one.
 
 ### The blob, by hand
 
+This is optional: the installer and choice **c** above already check the blob. It is
+for experts who want a second check. In `nano`, save with Ctrl+O and Enter, and
+exit with Ctrl+X.
+
 Whenever you save a base64 blob to your password manager — right after the
-one-time setup (Section 5.2) or right after any `YOUR_APP-secrets-commit`
-(Section 5.3) — verify it's a byte-for-byte match to what's actually live
+one-time setup ([INSTALLATION-AND-OPERATION.md, one-time setup](INSTALLATION-AND-OPERATION.md#52-one-time-setup)) or right after any `YOUR_APP-secrets-commit`
+([INSTALLATION-AND-OPERATION.md, day-to-day operation](INSTALLATION-AND-OPERATION.md#53-day-to-day-operation)) — verify it's a byte-for-byte match to what's actually live
 on disk, not a copy-paste mistake:
 
 ```bash
@@ -56,8 +58,10 @@ actually protecting the currently-live blob, not an older one from before a
 rotation you forgot to re-save.
 
 Once you're done verifying, clear this session's shell history, same as
-everywhere else a real secret has touched a terminal (Sections 5.2 step 10,
-5.3, and 8.2):
+everywhere else a real secret has touched a terminal (step 10 of
+[INSTALLATION-AND-OPERATION.md, one-time setup](INSTALLATION-AND-OPERATION.md#52-one-time-setup),
+[day-to-day operation](INSTALLATION-AND-OPERATION.md#53-day-to-day-operation) and
+[DISASTER-RECOVERY.md, recovery by hand](DISASTER-RECOVERY.md#82-with-the-key--by-hand)):
 
 ```bash
 # bash: history -c && history -w

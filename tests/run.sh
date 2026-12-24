@@ -147,7 +147,7 @@ ros_lock_dir() {
 # can see that a plaintext file was shredded and not just removed. Like the
 # real one it writes through a symlink, refuses what is not a file ("invalid
 # file type", a FIFO for one) and removes the name.
-# shellcheck disable=SC2329 # called by ros_mount_secrets_dir
+# shellcheck disable=SC2317,SC2329 # called by ros_mount_secrets_dir
 shred() {
   echo "shred $*" >> "$T/shred.log"
   echo "shred $*" >> "$T/ops.log"
@@ -663,6 +663,8 @@ expect "Section 5.5 drops a leftover edit tmpfs only when no edit is in progress
 render() {
   {
     echo "APP=${4:-myapp} APP_USER=myuser APP_UID=1001 APP_HOME=/home/myuser"
+    # the scripts carry the plain-copy function, as the installer puts it in
+    echo "PLAIN_LIB=\$(sed -n '/^# --- plain lib begin ---\$/,/^# --- plain lib end ---\$/p' '$INSTALLER')"
     echo "cat <<$2"
     awk -v s="$1" -v e="$2" 'f && $0 == e {exit} f {print} $0 == s {f=1}' "$INSTALLER"
     echo "$2"
@@ -692,10 +694,10 @@ done
 for h in open commit; do
   expect "rendered -secrets-$h passes sh -n" sh -n "$T/$h"
   expect "rendered -secrets-$h calls the guard and stops on refusal" \
-    grep -qxF '/usr/local/sbin/myapp-secrets-guard check || exit 1' "$T/$h"
+    grep -qE '^ *[/]usr/local/sbin/myapp-secrets-guard check( >/dev/null)? [|][|] exit 1$' "$T/$h"
   expect "rendered -secrets-$h clears coredump_filter before the guard runs" \
     line_before "$T/$h" '^if \[ -e /proc/[$][$]/coredump_filter \]; then echo 0 > /proc/[$][$]/coredump_filter; fi$' \
-                        '^/usr/local/sbin/myapp-secrets-guard check'
+                        '^ *[/]usr/local/sbin/myapp-secrets-guard check'
   expect "rendered -secrets-$h keeps the edit copy on the edit tmpfs" \
     grep -qx 'EDIT_FILE=/run/myapp-secrets-edit/env.edit' "$T/$h"
   expect "rendered -secrets-$h reports the .env's noswap status" \
@@ -710,20 +712,22 @@ expect "rendered -secrets-open no longer copies the running .env" \
 expect "rendered -secrets-open and -commit use the same marker line" \
   [ "$(grep '^MARK=' "$T/open")" = "$(grep '^MARK=' "$T/commit")" ]
 expect "rendered -secrets-open never puts a blob value on a command line" \
-  grep -qF 'grep -Fxv -f "$EDIT_FILE" "$RUNNING_ENV"' "$T/open"
+  grep -qF 'grep -Fxv -f "$EDIT_FILE" "$RUN_SNAP"' "$T/open"
 
 # The comparison block of -secrets-open, run against fixture files: names
 # only on screen, the running .env's extra lines below the marker.
-awk '/^if \[ -f "[$]RUNNING_ENV" \]; then$/ {f=1} f {print} f && /^fi$/ {exit}' "$T/open" > "$T/cmp.sh"
+awk '/^RUN_SNAP=/ {f=1} f {print} f && /^if \[ -e "[$]RUN_SNAP" \]/ {exit}' "$T/open" > "$T/cmp.sh"
+sed -n '/^# --- plain lib begin ---$/,/^# --- plain lib end ---$/p' "$INSTALLER" > "$T/plain.sh"
 mkdir -p "$T/ed"
 printf 'A_KEY=val-aaaa\nB_KEY=val-bbbb\nC_KEY=val-cccc\n' > "$T/ed/env.edit"
 printf 'A_KEY=val-aaaa\nB_KEY=val-CHANGED\n# a comment\n\nNEW_KEY=val-nnnn\n' > "$T/running.env"
 # The variables and the shred stand-in are for the sourced fixture script.
-# shellcheck disable=SC2034,SC2329,SC1091
+# shellcheck disable=SC2034,SC2317,SC2329,SC1091
 cmp_run() {
   EDIT_DIR=$T/ed EDIT_FILE=$T/ed/env.edit RUNNING_ENV=$T/running.env
   MARK=$(sed -n "s/^MARK='\(.*\)'$/\1/p" "$T/open")
   shred() { shift; rm -f "$@"; }  # shred is not on every test host
+  . "$T/plain.sh"
   . "$T/cmp.sh"
 }
 t "-secrets-open lists differing names, never values" 0 "*only in the running .env:*NEW_KEY*different value in the running:*B_KEY*not in the running .env (kept):*C_KEY*" cmp_run
@@ -747,7 +751,7 @@ cmp_run > /dev/null 2>&1
 # -secrets-commit from the marker cut up to the encryption, run against
 # fixture files.
 awk '/^systemd-creds encrypt / {exit} /^MARK_LINE=/ {f=1} f {print}' "$T/commit" > "$T/cut.sh"
-# shellcheck disable=SC2034,SC2329,SC1091
+# shellcheck disable=SC2034,SC2317,SC2329,SC1091
 cut_run() {
   EDIT_DIR=$T/ed EDIT_FILE=$T/ed/env.edit
   MARK=$(sed -n "s/^MARK='\(.*\)'$/\1/p" "$T/commit")
@@ -790,7 +794,7 @@ expect "rendered -secrets-drift clears coredump_filter before it decrypts" \
 expect "rendered -secrets-drift runs the swap guard before it decrypts" \
   line_before "$T/drift" '^"[$]GUARD" check ' '^blob > /dev/null'
 expect "rendered -secrets-drift reads the blob's lines as patterns from a pipe" \
-  grep -qF 'blob | grep -Fxv -f - "$RUNNING_ENV"' "$T/drift"
+  grep -qF 'blob | grep -Fxv -f - "$RUN_SNAP"' "$T/drift"
 expect "drift .path watches the running .env" grep -qx 'PathChanged=/run/myapp-secrets/.env' "$T/drift.path"
 expect "drift .path is set up after the noswap tmpfs is mounted" grep -qx 'After=myapp-secrets.service' "$T/drift.path"
 expect "drift .path starts the drift service" grep -qx 'Unit=myapp-secrets-drift.service' "$T/drift.path"
@@ -906,6 +910,13 @@ if [ "$(uname -s)" = Linux ]; then
   printf 'NEW_KEY=val-nnnn\n' >> "$D/running.env"
   chmod 777 "$D/hooks/50-record"
   t "drift: a hook others can write to is skipped" 0 "*skipping hook*" drift_run
+  # the app's user can replace the running .env with a link to any other file
+  chmod 755 "$D/hooks"; : > "$D/calls"
+  printf 'OTHER_SECRET=made-up-other-value\nA_KEY=val-aaaa\n' > "$D/other.env"
+  rm -f "$D/running.env"; ln -s "$D/other.env" "$D/running.env"
+  t "drift: a link as the running .env is refused, and nothing of it is read" 1 "*error: The running .env is not a plain file. Nothing was read.*" drift_run
+  expect "drift: no name of the other file is reported" not_grep -F OTHER_SECRET "$T/out"
+  expect "drift: no copy of it is left" [ ! -e "$D/state/myapp.running" ]
   expect "drift: the skipped hook did not run" [ -z "$(calls)" ]
   chmod 755 "$D/hooks/50-record"
 else
@@ -917,7 +928,7 @@ sh -c "$(grep -E '^EDIT_FILE=|sudo sh -c' "$T/open")" > "$T/out" 2>&1
 expect "rendered -secrets-open prints a single-quoted editor command" \
   grep -qxF "  sudo sh -c 'echo 0 > /proc/\$\$/coredump_filter && exec nano /run/myapp-secrets-edit/env.edit'" "$T/out"
 expect "rendered -secrets-commit names leftover plaintext on any early exit" \
-  line_before "$T/commit" '^trap .*shred -u' '^/usr/local/sbin/myapp-secrets-guard check'
+  line_before "$T/commit" '^trap .*shred -u' '^ *[/]usr/local/sbin/myapp-secrets-guard check'
 expect "rendered -secrets-commit unmounts the edit tmpfs after shred" \
   line_before "$T/commit" '^shred -u "[$]EDIT_FILE"$' '^umount "[$]EDIT_DIR" 2>/dev/null [|][|] true$'
 expect "rendered -secrets-commit survives the plain-directory fallback" \
@@ -964,10 +975,10 @@ expect "no copy of the old 'wc -l < /proc/swaps' test is left" \
   not_grep -F 'wc -l < /proc/swaps' "$INSTALLER"
 expect "installer checks swap before it writes any file" \
   line_before "$INSTALLER" '^if ! ros_guard; then$' '> "(/usr/local/sbin|/etc/systemd|[$]GUARD|[$]EDIT_FILE|/run/)'
-expect "installer clears its own coredump_filter before nano" \
-  line_before "$INSTALLER" '^if \[ -e "/proc/[$][$]/coredump_filter" \]' '^nano "[$]EDIT_FILE"$'
+expect "installer clears its own coredump_filter before the first secret is read" \
+  line_before "$INSTALLER" '^if \[ -e "/proc/[$][$]/coredump_filter" \]' '^  if add_secret "Name of your first secret'
 expect "installer mounts the edit tmpfs before the plaintext is written" \
-  line_before "$INSTALLER" '^if ! ros_mount_secrets_dir "[$]EDIT_DIR"; then$' '^: > "[$]EDIT_FILE"$'
+  line_before "$INSTALLER" '^if ! ros_mount_secrets_dir "[$]EDIT_DIR"; then$' '^[(]umask 077; : > "[$]EDIT_FILE"[)]$'
 expect "installer unmounts the edit tmpfs without dying on the fallback" \
   grep -qxF 'umount "$EDIT_DIR" 2>/dev/null || true' "$INSTALLER"
 expect "rendered guard documents all three subcommands" \
@@ -1058,7 +1069,7 @@ echo "# commit hooks (-secrets-commit)"
 expect "rendered -secrets-commit has its own hook directory" \
   grep -qx 'HOOK_DIR=/etc/ram-only-secrets/commit.d' "$T/commit"
 expect "rendered -secrets-commit runs hooks only with a time limit" \
-  [ "$(grep '"[$]h" "[$]@"' "$T/commit")" = '    timeout -k 10 60 "$h" "$@" </dev/null || { say "hook $h failed (exit $?)"; HOOKS_FAILED=$((HOOKS_FAILED + 1)); }' ]
+  [ "$(grep '"[$]h" "[$]@"' "$T/commit")" = '    if timeout -k 10 60 "$h" "$@" </dev/null; then' ]
 expect "rendered -secrets-commit runs the hooks after the unit restart" \
   line_before "$T/commit" '^systemctl restart ' '^run_hooks committed "myapp"$'
 expect "rendered -secrets-commit runs the hooks after the plaintext is gone" \
@@ -1267,9 +1278,11 @@ KEY_B64=$(base64 < "$SB/credential.secret" | tr -d '\n')
 BLOB_B64=$(base64 < "$SB/etc/myapp-env" | tr -d '\n')
 # Each stand-in writes down its arguments, then runs the real program.
 # base64 takes -d, -w0 and a FILE as GNU does, also where the real one is BSD's.
-for tool in od tr cut cat sha256sum; do
+for tool in od tr cut cat sha256sum install; do
   printf '#!/bin/sh\necho "%s $*" >> "%s/args"\nexec "%s" "$@"\n' "$tool" "$SB" "$(command -v "$tool")" > "$SB/bin/$tool"
 done
+# /bin/rm itself: a wrapper that finds "rm" on the PATH would find this one again
+printf '#!/bin/sh\necho "rm $*" >> "%s/args"\nexec /bin/rm "$@"\n' "$SB" > "$SB/bin/rm"
 cat > "$SB/bin/base64" <<B64_EOF
 #!/bin/sh
 echo "base64 \$*" >> "$SB/args"
@@ -1281,7 +1294,7 @@ if [ -n "\$dec" ]; then exec $(command -v base64) -d; fi
 $(command -v base64) | $(command -v tr) -d '\\n'
 B64_EOF
 chmod 755 "$SB/bin/"*
-sed -e "s|^KEY_FILE=.*|KEY_FILE=$SB/credential.secret|" -e "s|^MID_FILE=.*|MID_FILE=$SB/mid|" \
+sed -e "s|^KEY_FILE=.*|KEY_FILE=$SB/credential.secret|" -e "s|^MID_FILE=.*|MID_FILE=$SB/mid|" -e "s|^CRED_DIR=.*|CRED_DIR=$SB/etc|" -e "s|^UNSAVED_DIR=.*|UNSAVED_DIR=$SB/unsaved|" \
     -e '/^save_block "/d' "$T/save.sh" > "$T/save.pipe"
 # The same, told that it has a terminal.
 { cat "$T/save.pipe"; echo 'on_terminal() { true; }'; } > "$T/save.tty"
@@ -1291,7 +1304,7 @@ sb() {
   rm -rf "$SB/work" "$SB/args"
   mkdir -p "$SB/work"
   printf '%b' "$3" | (cd "$SB/work" && env PATH="$SB/bin" HOME="$SB/work" TMPDIR="$SB/work" \
-    "$SB_SH" -c ". '$T/$1'; save_block '$2' myapp myuser")
+    "$SB_SH" -c ". '$T/$1'; save_block '$2' myapp myuser; not_finished")
 }
 shows_key() { grep -qF "$KEY_B64" "$T/out"; }
 no_key() { ! shows_key; }
@@ -1302,89 +1315,659 @@ no_leak() {
     [ -z "$(ls -A "$SB/work")" ]
 }
 BLOB=$SB/etc/myapp-env
+MIDV=0123456789abcdef0123456789abcdef
+# answers on a first app: show the key? then paste back key, blob, machine ID
+ALL="$KEY_B64\n$BLOB_B64\n$MIDV\n\n"
+last_lines() { tail -n 2 "$T/out"; }
 
 t "save block (host key): every part, the labels, the commands, the restore pointer" 0 \
-  "*Save these in your password manager*together*plain KEY=value lines always work*1) Secret Encrypting Key*Type y and Enter*checksum, only for checking*SAVE THIS LINE, the Secret Encrypting Key:*2) Credstore blob (base64)*checksum, only for checking*SAVE THIS LINE, the Credstore blob of myapp:*3) Machine ID -- SAVE THIS LINE*0123456789abcdef0123456789abcdef*sudo myapp-secrets-open*sudo myapp-secrets-commit*5) Check what you saved*To restore on a new server (app myapp, user myuser)*DISASTER-RECOVERY.md*Have you saved them*" \
-  sb save.tty "$BLOB" 'y\ny\n'
-expect "save block: a clear yes shows the key" shows_key
+  "*Save these in your password manager*together*plain KEY=value lines always work*1) Secret Encrypting Key*type every*value in again*visible on this screen*SAVE THIS LINE, the Secret Encrypting Key:*paste it here*Correct.*2) Credstore blob (base64)*SAVE THIS LINE, the Credstore blob of myapp:*paste it here*Correct.*3) Machine ID -- SAVE THIS LINE*$MIDV*paste it here*Correct.*4) To change a value later*sudo myapp-secrets-open*To restore myapp (user myuser) on a new server*DISASTER-RECOVERY.md*Your values are still visible above.*Save all three now, if you haven't yet.*Then press Enter. This window will be cleared, so nobody can read them.*" \
+  sb save.tty "$BLOB" "$ALL"
+expect "save block: the key is shown" shows_key
+expect "save block: after Enter the screen and its scroll-back are cleared" grep -qF "$(printf '\033[3J\033[H\033[2J')" "$T/out"
+expect "save block: all confirmed, so no lasting mark of the key is left" [ ! -e "$SB/unsaved/secret-key.unsaved" ]
 expect "save block: the blob is shown as the backup line of Section 8.2" grep -qxF "$BLOB_B64" "$T/out"
+expect "save block: all confirmed, so no NOT FINISHED" not_grep -F 'NOT FINISHED' "$T/out"
 expect "save block: no program got the key or the blob, and no file holds them" no_leak
 expect "save block: every program it needs has a stand-in" not_grep -F 'not found' "$T/out"
-for yes in 'Y' 'yes'; do
-  sb save.tty "$BLOB" "$yes\ny\n" > "$T/out" 2>&1
-  expect "save block: '$yes' shows the key" shows_key
-done
-for no in 'n' 'no' 's' '' 'yess' 'show' ' '; do
-  sb save.tty "$BLOB" "$no\ny\n" > "$T/out" 2>&1
-  expect "save block: '$no' does not show the key" no_key
+expect "save block: no scrollback, checksum or long check line on the screen" not_grep -E 'scrollback|checksum, only|sudo bash -c|Section [0-9]|already saved' "$T/out"
+# there is no "later": whatever is answered, the key is shown, and it is asked for back
+for ans in '\n\n\n\n' 'n\n\n\n\n' 's\n\n\n\n' ' \n\n\n\n'; do
+  sb save.tty "$BLOB" "$ans" > "$T/out" 2>&1
+  expect "save block: '$ans' does not hide the key" shows_key
+  expect "save block: and does not ask whether to show it" not_grep -F 'Show it now' "$T/out"
 done
 sb save.tty "$BLOB" '' > "$T/out" 2>&1
-expect "save block: end of input does not show the key" no_key
-t "save block: a skipped key says how to show it later" 0 "*Skipped*sudo base64 -w0 $SB/credential.secret*" sb save.tty "$BLOB" 'n\ny\n'
-t "save block: output into a pipe or a file never shows the key" 0 "*does not go to a terminal*" sb save.pipe "$BLOB" 'y\ny\n'
+expect "save block: end of input shows the key and says it is not confirmed" shows_key
+sb save.tty "$BLOB" '\n\n\n\n' > "$T/out" 2>&1
+expect "save block: nothing confirmed ends with NOT FINISHED and the one command" \
+  [ "$(last_lines | tr '\n' ' ')" = 'NOT FINISHED: not confirmed as saved: the Secret Encrypting Key, the blob of myapp, the machine ID. When your password manager is open, run:  sudo myapp-secrets-open  and choose d. ' ]
+CSUM=$(sha256sum < "$SB/credential.secret" | cut -d' ' -f1)
+# the key was not pasted back: a lasting mark, a checksum only, never the key
+expect "save block: an unconfirmed key leaves a lasting mark" [ -s "$SB/unsaved/secret-key.unsaved" ]
+expect "save block: the mark is the key's checksum" [ "$(cat "$SB/unsaved/secret-key.unsaved")" = "$(sha256sum < "$SB/credential.secret")" ]
+expect "save block: the key is nowhere in the mark" not_grep -F "$KEY_B64" "$SB/unsaved/secret-key.unsaved"
+t "save block: a checksum pasted for the key is named as one" 0 "*Not correct: that is a checksum, not the value.*Correct.*" \
+  sb save.tty "$BLOB" "$CSUM\n$KEY_B64\n$BLOB_B64\n$MIDV\n\n"
+t "save block: another value pasted is named" 0 "*Not correct: that is the Credstore blob of myapp.*Not checked.*NOT FINISHED: not confirmed as saved: the Secret Encrypting Key*" \
+  sb save.tty "$BLOB" "$BLOB_B64\n"
+# the key and the machine ID cannot be skipped with Enter; the blob can
+KMSG='Without it no recovery is possible. Paste it to go on, or close the window to stop.'
+t "save block: an empty line does not skip the key or the machine ID" 0 "*$KMSG*Correct.*Correct.*$KMSG*Correct.*" \
+  sb save.tty "$BLOB" "\n\n$KEY_B64\n$BLOB_B64\n\n$MIDV\n\n"
+expect "save block: only the blob prompt says that Enter skips" [ "$(grep -c 'paste it here (Enter skips)' "$T/out")" = 1 ]
+expect "save block: and the prompts of key and machine ID do not (3 asks for the key, 2 for the ID)" [ "$(grep -c 'paste it here: ' "$T/out")" = 5 ]
+expect "save block: nothing is left unconfirmed then" not_grep -F 'NOT FINISHED' "$T/out"
+t "save block: Enter still skips the blob" 0 "*Correct.*Not checked.*Correct.*NOT FINISHED: not confirmed as saved: the blob of myapp.*" \
+  sb save.tty "$BLOB" "$KEY_B64\n\n$MIDV\n\n"
+expect "save block: the skipped blob leaves its mark, the confirmed key does not" [ -s "$SB/unsaved/myapp.unsaved-blob" ] && [ ! -e "$SB/unsaved/secret-key.unsaved" ]
+t "save block: the input ending stops the question for the key" 0 "*Not checked.*NOT FINISHED: not confirmed as saved: the Secret Encrypting Key*" \
+  sb save.tty "$BLOB" "\n"
+expect "save block: it did not ask in a loop" [ "$(grep -c "$KMSG" "$T/out")" -le 1 ]
+expect "save block: the unconfirmed key keeps its mark" [ -s "$SB/unsaved/secret-key.unsaved" ]
+t "save block: a cut value is not correct" 0 "*Not correct. Save the whole line under SAVE THIS LINE*" sb save.tty "$BLOB" "${KEY_B64%????}\n\n\n\n\n"
+expect "save block: pasted values are in no program's arguments" no_leak
+t "save block: output into a pipe or a file never shows the key or asks for one" 0 "*does not go to a terminal*NOT FINISHED*the Secret Encrypting Key*" sb save.pipe "$BLOB" "$ALL"
 expect "save block: nothing of the key in a piped run" no_key
-t "save block: answering no to 'saved?' says to save first" 0 "*Save them now*" sb save.tty "$BLOB" 'n\nn\n'
-t "save block: the scoped host key counts as the host key" 0 "*together*3) Machine ID -- SAVE THIS LINE*" sb save.tty "$SB/host-scoped.blob" 'n\ny\n'
+expect "save block: a piped run asks for no paste" not_grep -F 'paste it here' "$T/out"
+# another app's bundle is there already: the key may have been saved before
+: > "$SB/etc/older-env"
+t "save block: a second app asks for the saved key and does not show it" 0 "*Another app*Paste your saved key*Correct: your saved key is this server's key. It is not shown.*" \
+  sb save.tty "$BLOB" "$KEY_B64\n$BLOB_B64\n$MIDV\n\n"
+expect "save block: the accepted key is not on the screen" no_key
+expect "save block: a key pasted back correctly takes the mark away" [ ! -e "$SB/unsaved/secret-key.unsaved" ]
+t "save block: a wrong key is answered and then shown" 0 "*Paste your saved key*Not correct: that is a checksum*SAVE THIS LINE, the Secret Encrypting Key:*" \
+  sb save.tty "$BLOB" "$CSUM\n$KEY_B64\n$BLOB_B64\n$MIDV\n\n"
+t "save block: Enter instead of the key shows it" 0 "*SAVE THIS LINE, the Secret Encrypting Key:*" sb save.tty "$BLOB" "\n$KEY_B64\n$BLOB_B64\n$MIDV\n\n"
+rm -f "$SB/etc/older-env"
+t "save block: the scoped host key counts as the host key" 0 "*together*3) Machine ID -- SAVE THIS LINE*" sb save.tty "$SB/host-scoped.blob" '\n\n\n\n\n\n'
 for k in hosttpm hosttpmpk tpm tpmpk; do
   t "save block ($k): says nothing restores elsewhere and saves no key or machine ID" 0 \
-    "*TPM2 chip*does NOT*open on another server*plain KEY=value*nothing to save*Machine ID -- not needed*" sb save.tty "$SB/$k.blob" 'y\ny\n'
-  expect "save block ($k): the key is not shown, even on 'y'" no_key
+    "*TPM2 chip*does NOT*open on another server*plain KEY=value*nothing to save*Machine ID -- not needed*" sb save.tty "$SB/$k.blob" '\n\n'
+  expect "save block ($k): the key is not shown" no_key
 done
-t "save block: an empty key is named as readable by anyone" 0 "*WARNING*EMPTY key*nothing to save*" sb save.tty "$SB/null.blob" 'y\ny\n'
+t "save block: an empty key is named as readable by anyone" 0 "*WARNING*EMPTY key*nothing to save*" sb save.tty "$SB/null.blob" '\n\n'
 expect "save block (empty key): the host key is not shown" no_key
-t "save block: an unknown key type is called unknown" 0 "*Could not tell which key*nothing to save*" sb save.tty "$SB/other.blob" 'y\ny\n'
+t "save block: an unknown key type is called unknown" 0 "*Could not tell which key*nothing to save*" sb save.tty "$SB/other.blob" '\n\n'
+# the lasting mark of the key: a checksum, found again only for the same key
+kmk() { env PATH="$SB/bin" HOME="$SB/work" TMPDIR="$SB/work" "$SB_SH" -c ". '$T/save.tty'; $1"; }
+rm -rf "$SB/unsaved"
+t "key mark: none, so no reminder" 1 "" kmk 'key_unsaved_now'
+t "key mark: noted, so the reminder comes" 0 "" kmk 'mark_key; key_unsaved_now'
+expect "key mark: the file holds the checksum and not the key" \
+  [ "$(cat "$SB/unsaved/secret-key.unsaved")" = "$(sha256sum < "$SB/credential.secret")" ]
+expect "key mark: and only the checksum" not_grep -F "MADE-UP-KEY" "$SB/unsaved/secret-key.unsaved"
+kmode() { [ -n "$(find "$1" -maxdepth 0 -perm 600)" ]; }
+expect "key mark: readable by its owner only" kmode "$SB/unsaved/secret-key.unsaved"
+cp "$SB/credential.secret" "$SB/key.keep"; printf 'another' >> "$SB/credential.secret"
+t "key mark: another key on this server, no reminder" 1 "" kmk 'key_unsaved_now'
+mv "$SB/key.keep" "$SB/credential.secret"
+t "key mark: the same key again, the reminder is back" 0 "" kmk 'key_unsaved_now'
+t "key mark: pasted back, it is gone" 1 "" kmk 'rm -f "$KEY_MARK"; key_unsaved_now'
 mv "$SB/credential.secret" "$SB/key.gone"
-t "save block: a missing key file is one clear line, the install goes on" 0 "*$SB/credential.secret is not there or cannot be read: nothing to save*2) Credstore blob*sudo myapp-secrets-commit*" sb save.tty "$BLOB" 'y\ny\n'
+t "save block: a missing key file is one clear line, the install goes on" 0 "*$SB/credential.secret is not there or cannot be read: nothing to save*2) Credstore blob*sudo myapp-secrets-open*" sb save.tty "$BLOB" '\n\n'
 mv "$SB/key.gone" "$SB/credential.secret"
 expect "save block: redirects only to /dev/null or the error stream" \
-  [ "$(sed -e 's/2> *\/dev\/null//g' -e 's/>&2//g' "$T/save.sh" | grep -v '^[[:space:]]*#' | grep -c '>')" = 0 ]
+  [ "$(sed -e 's/2> *\/dev\/null//g' -e 's/>&2//g' "$T/save.sh" | grep -v '^[[:space:]]*#' | grep -v 'sha256sum < "[$]1" > "[$]UNSAVED_MARK"' | grep -v 'sha256sum < "[$]KEY_FILE" > "[$]KEY_MARK"' | grep -v 'cat <&8 > "[$]1"' | grep -c '>')" = 0 ]
 expect "save block is the last thing before the installer removes itself" \
-  line_before "$INSTALLER" '^save_block "/etc/credstore[.]encrypted/[$][{]APP[}]-env" "[$]APP" "[$]APP_USER"$' '^# --- Self-delete'
+  line_before "$INSTALLER" '^ *save_block "/etc/credstore[.]encrypted/[$][{]APP[}]-env" "[$]APP" "[$]APP_USER"$' '^# --- Self-delete'
+expect "installer: NOT FINISHED is the very last thing it prints" [ "$(tail -n 1 "$INSTALLER")" = not_finished ]
 expect "installer checks for the tools the block needs" grep -qE '^for tool in .* od cut tr cat .*; do$' "$INSTALLER"
 expect "rendered -secrets-commit names the blob the same way" \
   grep -qF 'Credstore blob (base64) -- it replaces the one in your password manager.' "$T/commit"
 expect "rendered -secrets-commit never prints the key" not_grep -F 'credential.secret' "$T/commit"
 expect "rendered -secrets-commit makes no claim about the key or the machine ID" not_grep -F 'machine ID' "$T/commit"
 
-# The check the screen prints: one saved value in, the name of what it is out.
-CHECK=$(sed -n '/^sudo bash -c /p' "$T/save.sh")
+expect "the installer writes the dialog from the values and menu blocks" \
+  sh -c "grep -qF \"sed -n '/^# --- values lib begin ---\\\$/,/^# --- values lib end ---\\\$/p' \\\"\\\$ros_src\\\"\" '$INSTALLER' && grep -qF \"sed -n '/^# --- menu lib begin ---\\\$/,/^# --- menu lib end ---\\\$/p' \\\"\\\$ros_src\\\"\" '$INSTALLER'"
+expect "rendered -secrets-open hands a terminal to the dialog, after the swap check" \
+  line_before "$T/open" '^ *[/]usr/local/sbin/myapp-secrets-guard check' '^  exec /usr/local/sbin/myapp-secrets-menu$'
+expect "rendered -secrets-commit is silent when the dialog calls it" \
+  grep -qx 'if \[ -n "${ROS_FROM_OPEN:-}" \]; then exit 0; fi' "$T/commit"
+
+# The dialog's functions, cut out as the installer does, on a made-up file.
+{ echo 'APP=myapp'
+  sed -n '/^# --- values lib begin ---$/,/^# --- values lib end ---$/p' "$INSTALLER"
+  sed -n '/^# --- menu lib begin ---$/,/^# --- menu lib end ---$/p' "$INSTALLER"; } > "$T/menu.sh"
+MD=$T/menu; mkdir -p "$MD"
+# md INPUT CODE: run CODE with EDIT_FILE and ORIG in place, INPUT on stdin
+# shellcheck disable=SC2034,SC1091 # the variables the dialog's functions read
+md() { printf '%b' "$1" | ( LC_ALL=C; export LC_ALL; EDIT_FILE=$MD/env; ORIG=$MD/orig; RUNNING_ENV=$MD/run.env; . "$T/menu.sh"; eval "$2" ); }
+reset_env() { printf '# my comment\nA_KEY=one\nexport B_KEY="two words"\n\nC_KEY=three\n' > "$MD/env"; cp "$MD/env" "$MD/orig"; rm -f "$MD/running" "$MD/run.env"; }
+reset_env
+# shellcheck disable=SC2016 # the values are meant literally
+ODD=' sp ace "quote" '"'"'single'"'"' #hash $HOME `id` a=b back\\slash \\n end '
+printf '%s\n' "$ODD" > "$MD/odd"
+t "dialog: a new secret is added with its length" 0 "*Added: NEW_KEY (7 characters)*" md 'NEW_KEY\nabc def\n' 'add_secret "Name: "'
+expect "dialog: and stands at the end, the rest untouched" \
+  [ "$(cat "$MD/env")" = "$(printf '# my comment\nA_KEY=one\nexport B_KEY="two words"\n\nC_KEY=three\nNEW_KEY=abc def')" ]
+expect "dialog: the value is not on the screen" not_grep -F 'abc def' "$T/out"
+reset_env
+IFS= read -r odd < "$MD/odd"
+# shellcheck disable=SC2034,SC1091
+printf 'ODD\n%s\n' "$odd" | ( LC_ALL=C; export LC_ALL; EDIT_FILE=$MD/env; . "$T/menu.sh"; add_secret 'Name: ' ) > "$T/out" 2>&1
+expect "dialog: spaces, quotes, #, \$, = and backslashes arrive exactly as typed" \
+  [ "$(sed -n 's/^ODD=//p' "$MD/env")" = "$odd" ]
+reset_env
+t "dialog: an existing name asks, default no" 0 "*B_KEY exists already. Replace it?*" md 'B_KEY\n\n' 'add_secret "Name: " || true'
+expect "dialog: and nothing changed" cmp -s "$MD/env" "$MD/orig"
+t "dialog: replaced on y, in place, export kept" 0 "*Changed: B_KEY (3 characters)*" md 'B_KEY\ny\nnew\n' 'add_secret "Name: "'
+expect "dialog: order and comments survive" \
+  [ "$(cat "$MD/env")" = "$(printf '# my comment\nA_KEY=one\nexport B_KEY=new\n\nC_KEY=three')" ]
+for bad in '1KEY' 'A-B' 'A B' 'A;B' 'Ä'; do
+  reset_env
+  t "dialog: '$bad' is no variable name" 0 "*A name has letters, digits and _ only*" md "$bad\nx\n" 'add_secret "Name: " || true'
+done
+reset_env
+t "dialog: an empty value is not saved" 0 "*An empty value is not saved.*" md 'NEW\n\n' 'add_secret "Name: " || true'
+expect "dialog: and the file is as before" cmp -s "$MD/env" "$MD/orig"
+printf 'PEM="line one\nline two"\n' > "$MD/env"
+t "dialog: a value of several lines is left to the editor" 0 "*PEM has several lines*" md 'PEM\ny\n' 'add_secret "Name: " || true'
+reset_env
+long=$(awk 'BEGIN { for (i = 0; i < 5484; i++) printf "%c", 65 + i % 26 }')
+t "dialog: a value of 5484 characters stays whole" 0 "*Added: LONG (5484 characters)*" md "LONG\n$long\n" 'add_secret "Name: "'
+expect "dialog: and is in the file as typed" [ "$(sed -n 's/^LONG=//p' "$MD/env")" = "$long" ]
+reset_env
+md '' 'rewrite A_KEY' > /dev/null
+expect "dialog: removing a secret keeps the other lines" \
+  [ "$(cat "$MD/env")" = "$(printf '# my comment\nexport B_KEY="two words"\n\nC_KEY=three')" ]
+printf '# my comment\nA_KEY=changed\nexport B_KEY="two words"\n\nD=4\n' > "$MD/env"
+t "dialog: changes are counted by name" 0 "3 *D* *A_KEY* *C_KEY*" md '' 'changes; printf "%s %s %s %s" "$COUNT" "$ADDED" "$CHANGED" "$REMOVED"'
+reset_env; echo '# more' >> "$MD/env"
+t "dialog: a changed comment counts as a change" 0 "1 1" md '' 'changes; printf "%s %s" "$COUNT" "$OTHER"'
+reset_env; printf 'x\n#### myapp-secrets-open: everything from this line down is NOT committed ####\nZ=below\n' >> "$MD/env"
+t "dialog: lines below the marker are not listed" 0 "A_KEY B_KEY C_KEY " md '' 'names_of "$EDIT_FILE" | tr "\n" " "'
+t "dialog: and stay where they are when a secret is added" 0 "*Added*" md 'Y\n1\n' 'add_secret "Name: "'
+expect "dialog: the new secret is above the marker" line_before "$MD/env" '^Y=1$' '^#### '
+reset_env; printf 'A_KEY=one\nexport B_KEY="two words"\nC_KEY=x\nE=5\n' > "$MD/run.env"
+t "dialog: drift is found by name: new, other value, missing" 0 "new= E;other= C_KEY;missing=;" md '' 'drift_names; printf "new=%s;other=%s;missing=%s;" "$D_NEW" "$D_OTHER" "$D_MISSING"'
+# the running .env can be replaced by the app's user: never read through a link
+OTHER=$MD/other.env; printf 'OTHER_SECRET=made-up-other-value\nA_KEY=one\n' > "$OTHER"
+printf 'A_KEY=one\n' > "$MD/plain.env"
+t "plain copy: a plain file is copied" 0 "" md '' 'RUNNING_ENV=$MD/plain.env; ros_copy_running "$MD/snap"'
+expect "plain copy: with all its lines" [ "$(cat "$MD/snap")" = 'A_KEY=one' ]
+rm -f "$MD/snap"
+t "plain copy: a file that is not there is 2" 2 "" md '' 'RUNNING_ENV=$MD/none.env; ros_copy_running "$MD/snap"'
+mkdir -p "$MD/dir.env"
+t "plain copy: a directory is refused" 1 "" md '' 'RUNNING_ENV=$MD/dir.env; ros_copy_running "$MD/snap"'
+ln -sf "$OTHER" "$MD/link.env"
+t "plain copy: a link is refused" 1 "" md '' 'RUNNING_ENV=$MD/link.env; ros_copy_running "$MD/snap"'
+ln -sf "$MD/nowhere" "$MD/dangling.env"
+t "plain copy: a link to nothing is refused too" 1 "" md '' 'RUNNING_ENV=$MD/dangling.env; ros_copy_running "$MD/snap"'
+expect "plain copy: and nothing was written for them" [ ! -e "$MD/snap" ]
+reset_env; ln -s "$OTHER" "$MD/run.env"
+t "dialog: a link as the running .env: said in plain words, no drift" 0 "*The running .env is not a plain file. Nothing was read.*new=;other=;missing=;" md '' 'drift_names; printf "new=%s;other=%s;missing=%s;" "$D_NEW" "$D_OTHER" "$D_MISSING"'
+t "dialog: and Keep has nothing to copy" 0 "*done*" md 'k\n' 'handle_drift; echo done'
+expect "dialog: nothing of the other file reached the saved secrets" not_grep -F made-up-other-value "$MD/env"
+expect "dialog: and the saved secrets are as they were" cmp -s "$MD/env" "$MD/orig"
+# running_is_saved: a link to a file that equals the saved secrets is no proof
+RS=$T/rs-bin; mkdir -p "$RS"
+printf '#!/bin/sh\nexit 0\n' > "$RS/systemctl"; printf '#!/bin/sh\ncat "${3%%.enc}.plain"\n' > "$RS/systemd-creds"; chmod 755 "$RS/systemctl" "$RS/systemd-creds"
+printf 'A_KEY=one\n' > "$MD/blob.plain"; : > "$MD/blob.enc"
+rm -f "$MD/run.env"; cp "$MD/blob.plain" "$MD/run.env"
+t "running_is_saved: a plain file with the saved lines is saved" 0 "" md '' 'PATH=$RS:$PATH; BLOB=$MD/blob.enc; running_is_saved'
+rm -f "$MD/run.env"; ln -s "$MD/blob.plain" "$MD/run.env"
+t "running_is_saved: a link to a file with the saved lines is no proof" 1 "" md '' 'PATH=$RS:$PATH; BLOB=$MD/blob.enc; running_is_saved'
+t "running_is_saved: also when the edit folder is gone, as after a commit" 0 "" md '' 'rm -f "$MD/run.env"; cp "$MD/blob.plain" "$MD/run.env"; EDIT_FILE=$MD/gone/env; PATH=$RS:$PATH; BLOB=$MD/blob.enc; running_is_saved'
+t "running_is_saved: a changed running file is not saved" 1 "" md '' 'printf "A_KEY=other\n" > "$MD/run.env"; PATH=$RS:$PATH; BLOB=$MD/blob.enc; running_is_saved'
+# Keep: a quoted value over several lines is not joined from the new first line and the old rest
+reset_env; rm -f "$MD/run.env"
+printf 'A_KEY=one\nCERT="new1\nnew2"\nSIMPLE=changed\n' > "$MD/run.env"
+printf 'A_KEY=one\nCERT="old1\nold2"\nSIMPLE=first\n' > "$MD/env"; cp "$MD/env" "$MD/orig"
+t "dialog: Keep: a value over two lines is sent to the editor, not joined" 0 "*These have several lines, so they are not copied here: CERT*" md 'k\n' 'open_editor() { :; }; handle_drift'
+expect "dialog: and a one-line change is kept all the same" grep -qx 'SIMPLE=changed' "$MD/env"
+expect "dialog: and the saved two lines stay as they were" [ "$(sed '/^#### /,$d' "$MD/env" | sed -n '/^CERT=/,/^old2/p')" = "$(printf 'CERT="old1\nold2"')" ]
+expect "dialog: no line above the marker holds the new start" [ "$(sed '/^#### /,$d' "$MD/env" | grep -c 'new1')" = 0 ]
+expect "dialog: and the running lines are below the marker, for the editor" [ "$(sed -n '/^#### /,$p' "$MD/env" | grep -c 'new1')" = 1 ]
+# a plain running value against saved lines that go on over two lines
+reset_env; rm -f "$MD/run.env"; printf 'A_KEY=one\nCERT=plain\n' > "$MD/run.env"
+printf 'A_KEY=one\nCERT="old1\nold2"\n' > "$MD/env"; cp "$MD/env" "$MD/orig"
+t "dialog: Keep: saved lines over two lines are not cut by a one-line value" 0 "*These have several lines*CERT*" md 'k\n' 'open_editor() { :; }; handle_drift'
+expect "dialog: and they are still two lines" grep -qx 'old2"' "$MD/env"
+reset_env; rm -f "$MD/run.env"
+t "dialog: one character is singular" 0 "*Added: ONE (1 character)*" md 'ONE\nx\n' 'add_secret "Name: "'
+for v in sk_live_4eC39HqLjWZzp9aBcDeF AbCd1234 ABCDEFGHIJKLMNOPQRSTUVWXYZABCDEFGHIJKLMNO; do
+  t "dialog: '$v' looks like a value: not taken without a y, not repeated" 1 "*looks like a value*" md "$v\n\n" 'add_secret "Name: "'
+  expect "dialog: and it is not on the screen" not_grep -F "$v" "$T/out"
+done
+t "dialog: a y takes such a name after all" 0 "*Added: AbCd1234*" md 'AbCd1234\ny\nv1\n' 'add_secret "Name: "'
+for v in API_KEY OPENAI_API_KEY_2 db_password S3_BUCKET myKey; do
+  t "dialog: '$v' is a name, no question" 0 "*Added: $v*" md "$v\nv1\n" 'add_secret "Name: "'
+  expect "dialog: $v was not asked about" not_grep -F 'looks like a value' "$T/out"
+done
+# a one-line value that starts with a quote, with a lone quote further down
+for later in "OTHER=it's" 'say "hi' "# don't"; do
+  printf '%s\n' "SQ='abc" 'DQ="abc' "$later" > "$MD/env"
+  t "dialog: not several lines because of a later: $later" 0 "one one" md '' 'for n in SQ DQ; do value_in "$EDIT_FILE" $n; several_lines $n && printf "many " || printf "one "; done | sed "s/ $//"'
+done
+printf '%s\n' 'PEM="line one' 'MIIB==' 'last line" # end' > "$MD/env"
+t "dialog: a value closed on a later line is several lines, a comment after it too" 0 "many" md '' 'value_in "$EDIT_FILE" PEM; several_lines PEM && printf many || printf one'
+t "dialog: backspaces are applied" 0 "abd" md '' 'no_backspaces "abc$(printf "\177")d"'
 VDOC=$REPO/documentation/VERIFYING-SAVED-BACKUP.md
-expect "the screen prints a one-line check" [ -n "$CHECK" ]
-expect "Section 6 prints the same check line" grep -qxF "$CHECK" "$VDOC"
-printf '%s\n' "$CHECK" | sed -e "s|/var/lib/systemd/credential.secret|$SB/credential.secret|" \
-  -e "s|/etc/credstore.encrypted/|$SB/etc/|" > "$T/check.sh"
-mkdir -p "$SB/sudo"
-printf '#!/bin/sh\nexec "$@"\n' > "$SB/sudo/sudo"
-chmod 755 "$SB/sudo/sudo"
-chk() { printf '%s\n' "$1" | PATH=$SB/sudo:$PATH sh "$T/check.sh"; }
-if command -v bash > /dev/null 2>&1; then
-  t "check: the saved key is named" 0 "*MATCH: your Secret Encrypting Key*" chk "$KEY_B64"
-  t "check: the saved blob is named with its app" 0 "*MATCH: the Credstore blob of myapp*" chk "$BLOB_B64"
-  t "check: a checksum saved instead of a value does not match" 0 "*NO MATCH*" chk "$(sha256sum < "$SB/etc/myapp-env" | cut -d' ' -f1)"
-  t "check: a cut value does not match" 0 "*NO MATCH*" chk "${KEY_B64%????}"
-  t "check: nothing pasted does not match" 0 "*NO MATCH*" chk ""
-  awk 'BEGIN { for (i = 0; i < 4112; i++) printf "%c", 33 + i % 90 }' > "$SB/credential.secret"
-  t "check: a key of the real size (5484 characters) is named" 0 "*MATCH: your Secret Encrypting Key*" chk "$(base64 < "$SB/credential.secret" | tr -d '\n')"
-  printf 'MADE-UP-KEY-not-a-real-host-secret' > "$SB/credential.secret"
-else
-  skipped "check line" "needs bash"
-fi
+expect "the chapter on checking names the command, not a long line" \
+  sh -c "grep -qF 'sudo YOUR_APP-secrets-open' '$VDOC' && ! grep -q '^sudo bash -c' '$VDOC' && ! grep -rq 'secrets-check' '$REPO/README.md' '$REPO/documentation' '$REPO/ram-only-secrets-install.sh'"
+grep "^sudo sh -c '.*-secrets-menu" "$REPO/documentation/COMPONENTS.md" | sed "s/^sudo sh -c '//; s/'\$//" |
+  sed "s|/usr/local/sbin/YOUR_APP-secrets-menu|$T/menu.byhand|g" > "$T/byhand.sh"
+( cd "$REPO" && sh "$T/byhand.sh" )
+{ printf '#!/bin/sh\nset -eu\nAPP=YOUR_APP\n'
+  sed -n '/^# --- values lib begin ---$/,/^# --- values lib end ---$/p' "$REPO/ram-only-secrets-install.sh"
+  sed -n '/^# --- menu lib begin ---$/,/^# --- menu lib end ---$/p' "$REPO/ram-only-secrets-install.sh"
+  printf 'menu_main\n'; } > "$T/menu.want"
+expect "the documented by-hand command makes the installer's dialog" cmp "$T/menu.want" "$T/menu.byhand"
+expect "and that file parses" sh -n "$T/menu.byhand"
+rm -f "$SB/bin/id"
+
+# one command for every change: no screen of the installer sends anyone to -commit
+expect "no screen of the installer names -secrets-commit as a step of the user" \
+  sh -c "! sed -n '/^# --- save block begin ---$/,/^# --- save block end ---$/p' '$REPO/ram-only-secrets-install.sh' | grep -qE 'secrets-commit|editor command'"
 
 # INSTALLATION-AND-OPERATION.md Section 5.0 shows the final screen as printed.
 awk '$0 == "<!-- final-screen: begin -->" {f=1; next} $0 == "<!-- final-screen: end -->" {f=0} f' \
   "$REPO/documentation/INSTALLATION-AND-OPERATION.md" | sed '1{/^```/d;}' | sed '${/^```/d;}' > "$T/screen.doc"
-sb save.tty "$BLOB" 'y\ny\n' > "$T/screen" 2>&1
+sb save.tty "$BLOB" "$ALL" > "$T/screen" 2>&1
 sed -e "s|$SB/mid|/etc/machine-id|g" -e "s|$SB/credential.secret|/var/lib/systemd/credential.secret|g" "$T/screen" |
-  # what the terminal adds: the "y" and Enter after each question
-  awk 'NR == 1 && $0 == "" { next }
-       { sub(/anything else skips[)]: /, "anything else skips): y\n"); sub(/\[y\/N\] /, "[y/N] y\n"); print }' > "$T/screen.norm"
+  # the clearing at the end is the terminal's business, not text
+  sed "s/$(printf '\033')\\[[0-9;]*[A-Za-z]//g" |
+  awk 'NR == 1 && $0 == "" { next } { print }' | sed 's/ *$//' > "$T/screen.norm"
 expect "Section 5.0 shows the final screen as the installer prints it" cmp -s "$T/screen.norm" "$T/screen.doc"
+
+echo "# Telegram notifications (notify/telegram.sh)"
+
+NT=$REPO/notify/telegram.sh
+NDOC=$REPO/documentation/NOTIFICATIONS.md
+expect "notify/telegram.sh exists" [ -f "$NT" ]
+expect "the installer points to the Telegram chapter" \
+  grep -qF 'documentation/NOTIFICATIONS.md, Section 10' "$INSTALLER"
+# A copy with its paths pointing into the fixture, and stand-ins for the tools
+# that need root or the network. The curl stand-in records what it is given and
+# answers from files; nothing is ever sent anywhere.
+N=$T/tg
+mkdir -p "$N/bin" "$N/drift.d" "$N/units"
+sed -e "s|^ENV_FILE=.*|ENV_FILE=$N/env|" -e "s|^BIN=.*|BIN=$N/sender|" \
+    -e "s|^HOOK_DIR=.*|HOOK_DIR=$N/drift.d|" -e "s|^HOOK=.*|HOOK=$N/drift.d/50-telegram|" \
+    -e "s|^HOOK_OWNER=.*|HOOK_OWNER=$(id -u)|" -e "s|^UNIT_DIR=.*|UNIT_DIR=$N/units|" \
+    -e "s|^CRED_DIR=.*|CRED_DIR=$N/cred|" -e "s|^RUN_DIR=.*|RUN_DIR=$N/run|" "$NT" > "$N/tg.sh"
+cat > "$N/bin/curl" <<CURL_EOF
+#!/bin/sh
+for a in "\$@"; do printf '%s\n' "\$a"; done >> "$N/argv"
+cat >> "$N/stdin"
+cat "$N/reply" 2> /dev/null
+exit \$(cat "$N/status" 2> /dev/null || echo 0)
+CURL_EOF
+printf '#!/bin/sh\n[ "$1" = -u ] && [ -z "${2:-}" ] && { echo 0; exit; }\n[ "$1" = -gn ] && echo "$2"\nexit 0\n' > "$N/bin/id"
+printf '#!/bin/sh\necho myserver\n' > "$N/bin/hostname"
+printf '#!/bin/sh\nwhile [ "$1" != -- ]; do shift; done\nshift\nexec "$@"\n' > "$N/bin/setpriv"
+# getent: the account install makes once useradd ran; "account-line" overrides it.
+printf '#!/bin/sh\n[ "$1" = passwd ] || { [ -e "%s/group-only" ]; exit; }\nif [ -e "%s/account-line" ]; then cat "%s/account-line"; elif grep -qx "$2" "%s/user-exists" 2> /dev/null; then echo "$2:x:999:999::/nonexistent:/usr/sbin/nologin"; else exit 2; fi\n' "$N" "$N" "$N" "$N" > "$N/bin/getent"
+# useradd: remembers the name, its last argument, as an existing user
+printf '#!/bin/sh\necho "$*" >> "%s/useradd"\nfor a in "$@"; do :; done\necho "$a" >> "%s/user-exists"\n' "$N" "$N" > "$N/bin/useradd"
+cat > "$N/bin/install" <<'INSTALL_EOF'
+#!/bin/sh
+dir=0 from= to=
+while [ $# -gt 0 ]; do
+  case $1 in -d) dir=1; shift ;; -m | -o | -g) shift 2 ;; *) from=$to to=$1; shift ;; esac
+done
+if [ "$dir" = 1 ]; then mkdir -p "$to"; else cp "$from" "$to" && chmod 755 "$to"; fi
+INSTALL_EOF
+printf '#!/bin/sh\nexit 0\n' > "$N/bin/chown"
+chmod 755 "$N/bin/"*
+TOK=123456789:TEST-token_not-real
+tg_env() { printf 'GUARDIAN_BOT_TOKEN=%s\nGUARDIAN_CHAT_ID=4242\n' "$TOK" > "$N/env"; }
+tg_reset() { rm -f "$N/argv" "$N/stdin" "$N/reply" "$N/status"; tg_env; printf '{"ok":true,"result":{}}' > "$N/reply"; }
+tg() { PATH=$N/bin:$PATH sh "$N/tg.sh" "$@"; }
+tg_calls() { grep -c '^-K$' "$N/argv" 2> /dev/null || true; }
+
+# install
+rm -f "$N/useradd" "$N/user-exists"
+t "telegram install: succeeds and names both next steps" 0 "*installed $N/sender and the hook*chat-id*ram-only-secrets-install.sh guardian guardian*" tg install
+expect "telegram install: makes the user without a login" \
+  [ "$(cat "$N/useradd")" = '--system --user-group --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin --comment ram-only-secrets notifier guardian' ]
+expect "telegram install: the hook hands its arguments to the sender as the unprivileged user" \
+  grep -qxF "exec setpriv --reuid=guardian --regid=guardian --init-groups --no-new-privs -- $N/sender send \"\$@\"" "$N/drift.d/50-telegram"
+tg install > /dev/null 2>&1
+expect "telegram install: a second run makes no second user" [ "$(grep -c . "$N/useradd")" = 1 ]
+: > "$N/drift.d/60-other"; chmod 755 "$N/drift.d/60-other"
+t "telegram install: says when another hook would send too" 0 "*60-other gets the reports too*" tg install
+rm -f "$N/drift.d/60-other"
+
+# dry run and message texts
+tg_reset
+t "telegram test --dry-run: prints a clearly marked test message, sends nothing" 0 "TEST from server myserver*nothing was sent*" tg test --dry-run
+expect "telegram test --dry-run: curl was not called" [ ! -e "$N/argv" ]
+tg send --dry-run drift myapp NEW_KEY "B_KEY C_KEY" "" > "$T/msg-drift"
+tg send --dry-run resolved myapp "" "" "" > "$T/msg-resolved"
+tg send --dry-run error myapp "" "" "" > "$T/msg-error"
+tg send --dry-run test guardian "" "" "" > "$T/msg-test"
+printf '%s\n' 'Your secrets changed on server myserver, app myapp' 'The running .env no longer matches your saved secrets.' \
+  'New: NEW_KEY' 'Other value: B_KEY, C_KEY' 'Missing: -' 'Names only, no values.' 'What to do on myserver:' \
+  'sudo myapp-secrets-open' 'telegram: dry run: nothing was sent' > "$T/msg-drift.want"
+expect "telegram: the drift message names server, app, names and both commands" cmp -s "$T/msg-drift.want" "$T/msg-drift"
+for ev in drift resolved error test; do
+  awk -v b="<!-- message-$ev: begin -->" -v e="<!-- message-$ev: end -->" \
+    '$0 == b {f=1; next} $0 == e {f=0} f' "$NDOC" | sed '1{/^```/d;}' | sed '${/^```/d;}' > "$T/msg-$ev.doc"
+  sed '$d' "$T/msg-$ev" > "$T/msg-$ev.body"
+  expect "NOTIFICATIONS.md shows the $ev message as sent" cmp -s "$T/msg-$ev.body" "$T/msg-$ev.doc"
+done
+
+# sending
+tg_reset
+t "telegram send: accepted" 0 "*Telegram accepted the message (drift, myapp)*" tg send drift myapp NEW_KEY "" ""
+expect "telegram send: the token is in no argument of curl" not_grep -F "$TOK" "$N/argv"
+expect "telegram send: the token goes to curl on standard input" grep -qF "url = \"https://api.telegram.org/bot$TOK/sendMessage\"" "$N/stdin"
+expect "telegram send: chat ID and text are sent" \
+  [ "$(grep -c -e '^data = "chat_id=4242"$' -e '^data-urlencode = "text=Your secrets changed on server myserver, app myapp' "$N/stdin")" = 2 ]
+expect "telegram send: the token is not printed" not_grep -F "$TOK" "$T/out"
+expect "telegram: the script keeps the token out of core dumps before it reads it" \
+  line_before "$NT" 'coredump_filter; fi$' '^  tok=[$][(]valn GUARDIAN_BOT_TOKEN WAECHTER_BOT_TOKEN[)]'
+expect "telegram send: curl reads no .curlrc and retries within the hook's limit" \
+  [ "$(grep -c -x -e '-q' -e '--retry-all-errors' -e '--retry-max-time' "$N/argv")" = 3 ]
+tg_reset
+PATH=$N/bin:$PATH sh "$N/drift.d/50-telegram" drift myapp NEW_KEY "" "" > "$T/out" 2>&1
+expect "telegram hook: a drift report reaches curl once" [ "$(tg_calls)" = 1 ]
+
+# refused input: nothing is escaped, nothing is sent
+tg_reset
+# shellcheck disable=SC2016
+for bad in 'A;rm' 'A$(id)' 'A"B' 'A-B' 'A
+B'; do
+  t "telegram send: refuses a name list with unexpected characters ($(printf '%s' "$bad" | tr '\n' ' '))" 2 "*refused*" tg send drift myapp "$bad" "" ""
+done
+t "telegram send: refuses an app name with a space" 2 "*refused: an app name*" tg send drift 'my app' A "" ""
+t "telegram send: refuses an unknown event" 2 "*refused: unknown event*" tg send boom myapp "" "" ""
+expect "telegram send: none of the refused reports reached curl" [ ! -e "$N/argv" ]
+printf 'GUARDIAN_BOT_TOKEN=1:a"url=evil\nGUARDIAN_CHAT_ID=4242\n' > "$N/env"
+t "telegram send: refuses a token with other characters, without printing it" 3 "!*evil*" tg send drift myapp A "" ""
+printf 'GUARDIAN_BOT_TOKEN=%s\nGUARDIAN_CHAT_ID=42" x\n' "$TOK" > "$N/env"
+t "telegram send: refuses a chat ID with other characters" 3 "*GUARDIAN_CHAT_ID*not a chat ID*" tg send drift myapp A "" ""
+printf 'GUARDIAN_CHAT_ID=4242\n' > "$N/env"
+t "telegram send: says when the token is missing" 3 "*GUARDIAN_BOT_TOKEN*missing*" tg send drift myapp A "" ""
+# the names inside the blob: new ones, old ones of an earlier version, both (the new win)
+chat_used() { grep -c -F "chat_id=$1" "$N/stdin" 2> /dev/null || true; }
+tg_reset
+printf 'WAECHTER_BOT_TOKEN=%s\nWAECHTER_CHAT_ID=4242\n' "$TOK" > "$N/env"
+t "telegram names: a blob with the old names only still sends" 0 "*accepted*" tg send test myapp "" "" ""
+expect "telegram names: to the chat of the old name" [ "$(chat_used 4242)" -ge 1 ]
+tg_reset
+printf 'GUARDIAN_BOT_TOKEN=%s\nGUARDIAN_CHAT_ID=4242\n' "$TOK" > "$N/env"
+t "telegram names: a blob with the new names only sends" 0 "*accepted*" tg send test myapp "" "" ""
+expect "telegram names: to the chat of the new name" [ "$(chat_used 4242)" -ge 1 ]
+tg_reset
+printf 'WAECHTER_BOT_TOKEN=1:old-token_not-real\nWAECHTER_CHAT_ID=222\nGUARDIAN_BOT_TOKEN=%s\nGUARDIAN_CHAT_ID=111\n' "$TOK" > "$N/env"
+t "telegram names: with both, the sender works" 0 "*accepted*" tg send test myapp "" "" ""
+expect "telegram names: with both, the new chat ID wins" [ "$(chat_used 111)" -ge 1 ]
+expect "telegram names: and the old chat ID is not used" [ "$(chat_used 222)" = 0 ]
+expect "telegram names: the token of the old name is not used either" not_grep -F "old-token_not-real" "$N/stdin"
+tg_reset
+printf 'WAECHTER_BOT_TOKEN=%s\nGUARDIAN_CHAT_ID=111\n' "$TOK" > "$N/env"
+t "telegram names: one new and one old name mix" 0 "*accepted*" tg send test myapp "" "" ""
+rm -f "$N/argv" "$N/stdin"
+rm -f "$N/env"
+t "telegram send: says when the instance is not there" 3 "*cannot read*guardian-secrets.service*" tg send drift myapp A "" ""
+expect "telegram send: nothing was sent without a usable token" [ ! -e "$N/argv" ]
+
+tg_reset
+long=$(awk 'BEGIN { for (i = 0; i < 700; i++) printf "NAME_%d ", i }')
+t "telegram send: a very long list is cut to what Telegram takes" 0 "*accepted*" tg send drift myapp "$long" "" ""
+expect "telegram send: the cut list says where the rest is" grep -q 'all names: see the journal' "$N/stdin"
+expect "telegram send: the steps after a cut list still arrive" grep -q 'sudo myapp-secrets-open"$' "$N/stdin"
+expect "telegram send: the cut message stays under 4096 characters" \
+  [ "$(grep '^data-urlencode' "$N/stdin" | wc -c)" -lt 4096 ]
+
+# each failure in words, and the report stays in the journal
+tg_fail() { # STATUS REPLY PATTERN NAME
+  tg_reset
+  printf '%s' "$1" > "$N/status"
+  printf '%s' "$2" > "$N/reply"
+  t "telegram: $4" 1 "*Telegram NOT sent: $3*in the journal only*" tg send drift myapp NEW_KEY "" ""
+  expect "telegram: $4 -- the token is not printed" not_grep -F "$TOK" "$T/out"
+}
+tg_fail 0 '{"ok":false,"error_code":401,"description":"Unauthorized"}' "the bot token is wrong or was revoked" "wrong token (401)"
+tg_fail 0 '{"ok":false,"error_code":404,"description":"Not Found"}' "the bot token is wrong (HTTP 404)" "wrong token (404)"
+tg_fail 0 '{"ok":false,"error_code":400,"description":"Bad Request: chat not found"}' "the chat ID is wrong" "wrong chat ID"
+tg_fail 0 "{\"ok\":false,\"error_code\":403,\"description\":\"Forbidden: bot can't initiate conversation with a user\"}" "open your bot in Telegram and press Start" "bot never started"
+tg_fail 0 '{"ok":false,"error_code":403,"description":"Forbidden: bot was blocked by the user"}' "you blocked the bot" "bot blocked"
+tg_fail 0 '{"ok":false,"error_code":403,"description":"Forbidden: bot is not a member of the channel chat"}' "the bot is not in that group or channel" "not in the channel"
+tg_fail 0 '{"ok":false,"error_code":429,"description":"Too Many Requests: retry after 5"}' "too many messages" "too many messages"
+tg_fail 0 '{"ok":false,"error_code":500,"description":"Internal <b>\"error\""}' "Telegram refused (HTTP 500): Internal b" "another error, plain characters only"
+tg_fail 0 'garbage' "Telegram's answer could not be read" "an unreadable answer"
+tg_fail 6 '' "no network*(DNS)" "no DNS"
+tg_fail 7 '' "no network*cannot be reached" "no connection"
+tg_fail 28 '' "no network*did not answer" "time-out"
+tg_fail 60 '' "the secure connection*failed" "certificate problem"
+tg_fail 2 '' "curl failed with exit status 2" "another curl failure"
+
+# chat IDs, read with the token on standard input
+tg_reset
+printf '{"ok":true,"result":[{"update_id":1,"message":{"chat":{"id":4242,"type":"private"},"text":"hi"}},{"update_id":2,"channel_post":{"chat":{"id":-100777,"type":"channel"}}},{"update_id":3,"message":{"chat":{"id":4242,"type":"private"}}}]}' > "$N/reply"
+# before the instance exists, the token is typed at a prompt, never stored
+rm -f "$N/env" "$N/argv" "$N/stdin"
+tg_ask() { printf '%s\n' "$1" | tg chat-id-read; }
+t "telegram chat-id without instance: asks for the token and lists the chats" 0 "*Paste the bot token*4242*" tg_ask "$TOK"
+expect "telegram chat-id without instance: the pasted token is in no argument" not_grep -F "$TOK" "$N/argv"
+expect "telegram chat-id without instance: the pasted token is not printed" not_grep -F "$TOK" "$T/out"
+expect "telegram chat-id without instance: stores nothing" [ ! -e "$N/env" ]
+t "telegram chat-id without instance: refuses what is no token" 3 "*you pasted*is not a bot token*" tg_ask 'x"y'
+expect "telegram chat-id: hides the typing and restores the exact terminal state" \
+  sh -c "grep -qF 'rh_tty=\$(stty -g' '$NT' && grep -qF 'stty -echo' '$NT' && grep -qF 'trap '\\''stty \"\$rh_tty\"'\\'' EXIT' '$NT'"
+expect "telegram install: the sender is replaced by a new file, never written in place" \
+  sh -c "grep -qF 'mv -f \"\$BIN.new\" \"\$BIN\"' '$NT' && ! grep -qF 'cat \"\$BIN.new\" > \"\$BIN\"' '$NT' && grep -qF 'rm -f \"\$BIN.new\"' '$NT'"
+t "telegram install: from a pipe it refuses, with one plain sentence" 3 "*Could not read this script*not from a pipe*" sh -c 'sh -s install < "$1"' _ "$NT"
+expect "telegram install: and the shell was not copied anywhere" [ ! -e /usr/local/sbin/ram-only-secrets-telegram.sh ]
+expect "installer: the core-dump filter is set at the start, before any answer is read" \
+  line_before "$INSTALLER" '^if \[ -e "/proc/[$][$]/coredump_filter" \]; then echo 0 > "/proc/[$][$]/coredump_filter"; fi$' '^read -r PM_CHOSEN$'
+expect "telegram chat-id: and no stty at all where stty fails" \
+  sh -c "grep -qF 'if [ -t 0 ] && rh_tty=' '$NT'"
+tg_env
+t "telegram chat-id: lists each chat ID once" 0 "*GUARDIAN_CHAT_ID*-100777 (channel)
+4242 (private)" tg chat-id-read
+expect "telegram chat-id: the token is in no argument" not_grep -F "$TOK" "$N/argv"
+printf '{"ok":true,"result":[]}' > "$N/reply"
+t "telegram chat-id: says to write to the bot first" 1 "*no messages yet*24 hours*" tg chat-id-read
+printf '{"ok":false,"error_code":409,"description":"Conflict: webhook is active"}' > "$N/reply"
+t "telegram chat-id: explains a webhook" 1 "*webhook*" tg chat-id-read
+
+# The real path and the hook's ownership rules need GNU stat and find.
+if [ "$(uname -s)" = Linux ]; then
+  tg_reset
+  t "telegram test: hook, user, token, accepted" 0 "*note: no app on this server has a watcher*Telegram accepted the message (test, guardian)*" tg test
+  expect "telegram test: the message is marked as a test" grep -qF 'text=TEST from server myserver' "$N/stdin"
+  : > "$N/units/guardian-secrets-drift.path"
+  t "telegram test: the token instance's own drift check does not count" 0 "*note: no app on this server has a watcher*" tg test
+  : > "$N/units/myapp-secrets-drift.path"
+  t "telegram test: no note once an app has a drift check" 0 "!*note: no app*" tg test
+  tg_reset
+  printf '{"ok":false,"error_code":401,"description":"Unauthorized"}' > "$N/reply"
+  t "telegram test: a failure ends with status 1 and says why" 1 "*NOT sent: the bot token is wrong*" tg test
+  chmod 777 "$N/drift.d/50-telegram"
+  t "telegram test: says when others can write the hook" 3 "*not owned by root, or others can write*" tg test
+  chmod 750 "$N/drift.d/50-telegram"
+  chmod 777 "$N/drift.d"
+  t "telegram test: says when others can write the hook directory" 3 "*others can write*skip the hook*" tg test
+  chmod 755 "$N/drift.d"
+  chmod 640 "$N/drift.d/50-telegram"
+  t "telegram test: says when the hook is not executable" 3 "*not executable*" tg test
+  chmod 750 "$N/drift.d/50-telegram"
+  # A failing send does not stop the other hooks of the drift check.
+  DX=$T/drift-fx
+  cp "$N/drift.d/50-telegram" "$DX/hooks/10-telegram"
+  chmod 755 "$DX/hooks/10-telegram"
+  tg_reset
+  printf '6' > "$N/status"
+  cp "$DX/blob.plain" "$DX/running.env"
+  printf 'TG_NEW=1\n' >> "$DX/running.env"
+  : > "$DX/calls"
+  rm -f "$DX/state/myapp"
+  tg_drift() { PATH=$DX/bin:$N/bin:$PATH sh "$DX/drift"; }
+  t "telegram: a failed send is logged, the drift check goes on" 0 "*Telegram NOT sent*hook *10-telegram failed*" tg_drift
+  expect "telegram: the hook after the failed one still ran" [ "$(sed 's/ *$//' "$DX/calls")" = "drift myapp TG_NEW" ]
+  rm -f "$DX/hooks/10-telegram"
+else
+  skipped "telegram test command and drift fixture" "needs Linux stat, find -perm and coreutils"
+fi
+
+t "telegram remove: removes the hook and the sender" 0 "*journal only*Section 10.7*" tg remove
+expect "telegram remove: hook and sender are gone" [ ! -e "$N/drift.d/50-telegram" ]
+
+# NOTIFICATIONS.md links the script instead of printing a second copy of it.
+expect "NOTIFICATIONS.md links notify/telegram.sh" grep -qF '(../notify/telegram.sh)' "$NDOC"
+expect "NOTIFICATIONS.md holds no copy of the script" not_grep -x '#!/bin/sh' "$NDOC"
+
+# the instance name is chosen at install time
+rm -f "$N/useradd" "$N/user-exists"
+t "telegram install NAME: succeeds with another instance name" 0 "*user mybot*" tg install mybot
+expect "telegram install NAME: makes that user" grep -q -- ' mybot$' "$N/useradd"
+expect "telegram install NAME: the installed sender reads that instance" grep -qx 'APP=mybot' "$N/sender"
+expect "telegram install NAME: the hook runs as that user" grep -qF -- '--reuid=mybot --regid=mybot' "$N/drift.d/50-telegram"
+for bad in 'My' 'a b' '-x' 'a;b' 'a.b'; do
+  t "telegram install NAME: refuses '$bad'" 2 "*refused*" tg install "$bad"
+done
+expect "telegram: the default instance is guardian" grep -qx 'APP=guardian' "$NT"
+rm -f "$N/drift.d/50-telegram" "$N/sender" "$N/useradd" "$N/user-exists"
+
+# find-chat: what the installer's guide uses. Token on stdin, IDs alone on stdout.
+tg_reset
+rm -f "$N/env"
+printf '{"ok":true,"result":[{"message":{"chat":{"id":4242,"type":"private"}}},{"channel_post":{"chat":{"id":-100777}}}]}' > "$N/reply"
+tg_find() { printf '%s\n' "$1" | tg find-chat 2> "$N/err"; }
+t "telegram find-chat: prints only the chats" 0 "-100777
+4242 (private)" tg_find "$TOK"
+expect "telegram find-chat: the token is in no argument" not_grep -F "$TOK" "$N/argv"
+printf '{"ok":true,"result":[]}' > "$N/reply"
+t "telegram find-chat: no message yet is status 1, nothing printed" 1 "" tg_find "$TOK"
+printf '{"ok":false,"error_code":401,"description":"Unauthorized"}' > "$N/reply"
+t "telegram find-chat: a wrong token is status 4" 4 "" tg_find "$TOK"
+expect "telegram find-chat: and says so" grep -q 'the bot token is wrong' "$N/err"
+printf 6 > "$N/status"
+t "telegram find-chat: no network is status 2" 2 "" tg_find "$TOK"
+rm -f "$N/status"
+t "telegram find-chat: what is no token is status 3" 3 "" tg_find 'x"y'
+
+printf '{"ok":true,"result":[{"message":{"chat":{"id":4242,"first_name":"Anna","username":"anna_x","type":"private"}}},{"message":{"chat":{"id":-9,"title":"Ops \\"team\\"","type":"group"}}}]}' > "$N/reply"
+t "telegram find-chat: a chat is shown with its name" 0 "-9 (group, Ops )
+4242 (private, Anna, @anna_x)" tg_find "$TOK"
+
+# the account that may hold the bot token
+rm -f "$N/account-line" "$N/user-exists" "$N/group-only"
+t "telegram account: a free name is fine" 0 "" tg account newname
+: > "$N/group-only"
+t "telegram account: a group of that name is status 2" 2 "" tg account users
+rm -f "$N/group-only"
+for line in 'root:x:0:0:root:/root:/bin/bash' 'u:x:1001:1001::/home/u:/usr/sbin/nologin' \
+            'u:x:998:998::/nonexistent:/bin/sh' 'u:x:33:33::/:/usr/sbin/nologin'; do
+  printf '%s\n' "$line" > "$N/account-line"
+  t "telegram account: refuses $line" 1 "" tg account u
+  t "telegram install: refuses it too ($line)" 3 "*account of its own*" tg install u
+done
+# an account of the right shape is taken only if it was made for this
+printf 'www-data:x:33:33:www-data:/nonexistent:/usr/sbin/nologin\n' > "$N/account-line"
+t "telegram account: refuses a distribution's account of the same shape" 1 "" tg account www-data
+printf 'guardian:x:998:998::/nonexistent:/usr/sbin/nologin\n' > "$N/account-line"
+t "telegram account: takes guardian as other tools make it" 0 "" tg account guardian
+printf 'mybot:x:998:998:ram-only-secrets notifier:/nonexistent:/usr/sbin/nologin\n' > "$N/account-line"
+t "telegram account: takes an account this sender made" 0 "" tg account mybot
+printf 'own:x:998:998::/home/own:/usr/sbin/nologin\n' > "$N/account-line"
+t "telegram account: refuses another account without an instance" 1 "" tg account own
+mkdir -p "$N/cred"; : > "$N/cred/own-env"
+t "telegram account: takes one that has an instance of this pipeline" 0 "" tg account own
+rm -rf "$N/cred" "$N/account-line"
+
+# what was changed by hand, or points to another notifier, is not overwritten
+rm -f "$N/useradd" "$N/user-exists" "$N/sender" "$N/drift.d/50-telegram"
+tg install > /dev/null 2>&1
+t "telegram install: a second run over its own files is fine" 0 "*installed*" tg install
+echo '# mine' >> "$N/drift.d/50-telegram"; echo '# mine' >> "$N/sender"
+t "telegram install: a changed sender and hook are left alone" 5 "*not changed: *sender and *50-telegram*--replace*" tg install
+expect "telegram install: they are still the changed ones" [ "$(cat "$N/sender" "$N/drift.d/50-telegram" | grep -c '^# mine$')" = 2 ]
+t "telegram install --check: says the same, changes nothing" 5 "*not changed*" tg install guardian --check
+expect "telegram install --check: still the changed ones" [ "$(cat "$N/sender" "$N/drift.d/50-telegram" | grep -c '^# mine$')" = 2 ]
+rm -f "$N/useradd" "$N/user-exists"
+t "telegram install --check: a free name and no difference is fine" 0 "" sh -c "rm -f '$N/sender' '$N/drift.d/50-telegram'; PATH='$N/bin':\$PATH sh '$N/tg.sh' install other --check"
+expect "telegram install --check: makes no user and no file" [ ! -e "$N/useradd" ] && [ ! -e "$N/sender" ]
+tg install > /dev/null 2>&1; echo '# mine' >> "$N/drift.d/50-telegram"; echo '# mine' >> "$N/sender"
+t "telegram install --replace: overwrites them" 0 "*installed*" tg install guardian --replace
+t "telegram install: another name says where reports go now, and leaves it" 5 '*go to the notifier "guardian" at the moment, not to "other"*' tg install other
+expect "telegram install: the hook still runs as guardian" grep -qF -- '--reuid=guardian ' "$N/drift.d/50-telegram"
+rm -f "$N/drift.d/50-telegram" "$N/sender" "$N/useradd" "$N/user-exists"
+
+# The installer is one file: it carries the sender, unchanged.
+awk '/<<.SENDER_EOF.$/ {f=1; next} /^SENDER_EOF$/ {f=0} f' "$INSTALLER" > "$T/sender.embedded"
+expect "the installer carries notify/telegram.sh unchanged" cmp -s "$NT" "$T/sender.embedded"
+
+echo "# recovery: the checks on what is pasted"
+
+awk '/^# --- recovery lib begin ---$/ {f=1} f {print} /^# --- recovery lib end ---$/ {exit}' "$INSTALLER" > "$T/rec.sh"
+expect "installer has a recovery block" grep -q '^explain_decrypt() {$' "$T/rec.sh"
+RC=$T/rec; mkdir -p "$RC"
+# shellcheck disable=SC1091
+rec() { ( . "$T/rec.sh"; "$@" ); }
+head -c 4112 /dev/urandom > "$RC/key.bin"
+KEYLINE=$(base64 < "$RC/key.bin" | tr -d '\n')
+expect "a saved key line has 5484 characters" [ "${#KEYLINE}" = 5484 ]
+t "recovery: a whole key is accepted" 0 "" rec key_decode "$KEYLINE" "$RC/out"
+expect "recovery: and decoded byte for byte" cmp -s "$RC/key.bin" "$RC/out"
+rm -f "$RC/out"
+t "recovery: a cut key is named with both lengths" 1 "*not the whole key*4095 characters*5484*" rec key_decode "$(printf %s "$KEYLINE" | cut -c1-4095)" "$RC/out"
+expect "recovery: nothing is left from a refused key" [ ! -e "$RC/out" ]
+t "recovery: what is not base64 is refused" 1 "*not the saved key line*" rec key_decode "$(printf '%5484s' x | tr ' ' '!')" "$RC/out"
+t "recovery: a blob decodes" 0 "" rec blob_decode "$(printf 'made-up' | base64)" "$RC/blob"
+t "recovery: a damaged blob line is refused" 1 "*not the whole blob*" rec blob_decode 'abc!def' "$RC/blob"
+t "recovery: a machine ID of 32 hex characters" 0 "" rec mid_ok 0123456789abcdef0123456789abcdef
+for bad in 0123456789abcdef0123456789abcde 0123456789abcdef0123456789abcdef0 0123456789ABCDEF0123456789abcdef 0123456789abcdef0123456789abcdeg ''; do
+  t "recovery: not a machine ID: '$bad'" 1 "" rec mid_ok "$bad"
+done
+# explain_decrypt APP ERRFILE KEYCOPY
+: > "$RC/keycopy"
+echo "Failed to determine local credential key: No such file or directory" > "$RC/err"
+t "recovery: a deleted key copy means key and machine ID do not fit" 10 "*do not belong together*OLD server*" rec explain_decrypt myapp "$RC/err" "$RC/gone"
+echo "Embedded credential name 'app1-env' does not match filename 'nope-env', refusing." > "$RC/err"
+t "recovery: a wrong app name is answered with the right one" 12 '*for the app "app1", not "nope"*' rec explain_decrypt nope "$RC/err" "$RC/keycopy"
+echo "Encrypted file too short." > "$RC/err"
+t "recovery: a cut blob" 13 "*not the whole blob*" rec explain_decrypt myapp "$RC/err" "$RC/keycopy"
+echo "Decryption failed (incorrect key?): error:00000000" > "$RC/err"
+t "recovery: a wrong key, with the manual way" 11 "*does not open with this key*DISASTER-RECOVERY.md*" rec explain_decrypt myapp "$RC/err" "$RC/keycopy"
+
+echo "Decryption failed: x" > "$RC/err"
+t "recovery: an unknown answer of systemd is shown" 11 "*systemd says: Decryption failed: x*" rec explain_decrypt myapp "$RC/err" "$RC/keycopy"
+for e in 'unshare: unshare failed: Operation not permitted' 'mount: /etc/machine-id: permission denied.'; do
+  echo "$e" > "$RC/err"
+  t "recovery: a failed mount is not blamed on the values ($e)" 14 "*Nothing is wrong with your values*DISASTER-RECOVERY.md*" rec explain_decrypt myapp "$RC/err" "$RC/keycopy"
+done
+
+# The one command that opens an old blob: the old machine ID laid over
+# /etc/machine-id in a private mount namespace, the key named to systemd.
+awk '/^old_decrypt[(][)] [{]/ {f=1} f {print} f && /^}$/ {exit}' "$INSTALLER" > "$RC/dec.sh"
+mkdir -p "$RC/bin" "$RC/dir"; : > "$RC/dir/key.saved"
+printf '#!/bin/sh\nprintf "%%s\\n" "$@" > "%s/args"\n' "$RC" > "$RC/bin/unshare"; chmod 755 "$RC/bin/unshare"
+# shellcheck disable=SC1091,SC2034 # cut out of the installer above
+( REC_DIR=$RC/dir; PATH=$RC/bin:$PATH; . "$RC/dec.sh"; old_decrypt myapp )
+printf '%s\n' -m sh -c 'mount --bind "$1" /etc/machine-id && SYSTEMD_CREDENTIAL_SECRET="$2" exec systemd-creds decrypt --name="$3" "$4" "$5"' \
+  recover "$RC/dir/mid" "$RC/dir/key" myapp-env "$RC/dir/blob" "$RC/dir/plain" > "$RC/args.want"
+expect "recovery: old blobs are opened with the old machine ID and key, for one command only" cmp -s "$RC/args.want" "$RC/args"
+
+echo "# final screen with several instances"
+
+cp "$SB/etc/myapp-env" "$SB/etc/guardian-env"
+sb2() {
+  rm -rf "$SB/work" "$SB/args"; mkdir -p "$SB/work"
+  printf '%b' "$1" | (cd "$SB/work" && env PATH="$SB/bin" HOME="$SB/work" TMPDIR="$SB/work" NOTIFY_NAME=guardian SB_RECOVERED="${2:-}" \
+    "$SB_SH" -c ". '$T/save.tty'; save_block '$SB/etc/myapp-env' myapp myuser '$SB/etc/guardian-env' guardian guardian; not_finished")
+}
+t "final screen: key once, then one block per instance with its commands" 0 \
+  "*1) Secret Encrypting Key*2) Credstore blob*myapp -- the app's secrets*SAVE THIS LINE, the Credstore blob of myapp:*guardian -- your Telegram bot token and chat ID*SAVE THIS LINE, the Credstore blob of guardian:*3) Machine ID*4) To change a value later*myapp -- the app's secrets:*sudo myapp-secrets-open*guardian -- your Telegram bot token and chat ID:*sudo guardian-secrets-open*To restore myapp (user myuser) and guardian (user guardian) on a new server*" \
+  sb2 "y\n$KEY_B64\n$BLOB_B64\n$BLOB_B64\n$MIDV\n"
+expect "final screen: the key is shown once" [ "$(grep -cF "$KEY_B64" "$T/out")" = 1 ]
+expect "final screen: all confirmed, no NOT FINISHED" not_grep -F 'NOT FINISHED' "$T/out"
+sb1n() { rm -rf "$SB/work"; mkdir -p "$SB/work"; printf '\n\n\n' | (cd "$SB/work" && env PATH="$SB/bin" HOME="$SB/work" TMPDIR="$SB/work" NOTIFY_NAME=guardian \
+    "$SB_SH" -c ". '$T/save.tty'; save_block '$SB/etc/guardian-env' guardian guardian"); }
+t "final screen: the notifier alone says what its commands are for" 0 "*4) To change a value later*guardian -- your Telegram bot token and chat ID:*sudo guardian-secrets-open*" sb1n
+t "final screen: not after a recovery, no 'NEW' notice" 0 "!*These values are NEW*" sb2 '\n\n\n\n\n\n'
+t "final screen: after a recovery it says the values are new" 0 "*These values are NEW*old server is gone*" sb2 '\n\n\n\n\n\n' 1
 
 echo "# syntax and lint"
 
 for s in sh dash bash ksh; do
   if command -v "$s" >/dev/null 2>&1; then
-    for f in "$INSTALLER" "$HERE/run.sh" "$HERE/docker.sh" "$HERE/podman.sh" "$WS" "$T/guard" "$T/open" "$T/commit"; do
+    for f in "$INSTALLER" "$HERE/run.sh" "$HERE/docker.sh" "$HERE/podman.sh" "$WS" "$NT" "$T/guard" "$T/open" "$T/commit"; do
       expect "$s -n ${f##*/}" "$s" -n "$f"
     done
   else
@@ -1392,7 +1975,7 @@ for s in sh dash bash ksh; do
   fi
 done
 if command -v shellcheck >/dev/null 2>&1; then
-  for f in "$INSTALLER" "$HERE/run.sh" "$HERE/docker.sh" "$HERE/podman.sh" "$WS" "$T/guard" "$T/open" "$T/commit"; do
+  for f in "$INSTALLER" "$HERE/run.sh" "$HERE/docker.sh" "$HERE/podman.sh" "$WS" "$NT" "$T/guard" "$T/open" "$T/commit"; do
     if shellcheck -s sh "$f" > "$T/sc" 2>&1; then
       ok "shellcheck ${f##*/}"
     else
