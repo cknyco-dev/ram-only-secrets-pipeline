@@ -1,7 +1,7 @@
 # Notifications
 
-Section 10 of the documentation. It assumes the drift check of
-[`COMPONENTS.md` Section 4.6](COMPONENTS.md#46-the-drift-check-noticing-what-changed-the-running-env)
+This page assumes the drift check of
+[COMPONENTS.md, the drift check](COMPONENTS.md#46-the-drift-check-noticing-what-changed-the-running-env)
 is installed for your app (the installer does that). The placeholder
 convention is the same as everywhere else: `YOUR_APP` and the like are
 stand-ins for your own names.
@@ -11,13 +11,17 @@ log (the journal), and nothing else happens. If you want them on your
 phone, you can switch on Telegram messages. That takes one bot, one small
 script and one more instance of this pipeline that holds the bot token in
 RAM. You can do it at any time, also on a host that has been running for
-months, without touching your app's encrypted bundle.
+months, without touching your app's Credstore blob.
+
+A **drift** is a difference between the running `.env` and your saved secrets, for
+example when your app wrote into the file. The **journal** is the server's log;
+you read it with `journalctl`.
 
 ## 10.1 What is reported, and what is not
 
 Reported, by **name only, never a value**:
 
-- **drift**: the running `.env` differs from its encrypted copy: names that
+- **drift**: the running `.env` differs from your saved secrets (the Credstore blob): names that
   are new, have another value, or are missing;
 - **resolved**: they match again;
 - **check failed**: the check could not compare them (for example the swap
@@ -27,7 +31,7 @@ Not reported:
 
 - any value, at any time;
 - a change that is undone within the 15 seconds the check waits;
-- a change to the encrypted bundle itself (only `YOUR_APP-secrets-commit`
+- a change to the Credstore blob itself (only `YOUR_APP-secrets-commit`
   writes it);
 - anything about an app that has no drift check;
 - that the server is off, or that the check is not running at all. A
@@ -37,7 +41,7 @@ Not reported:
 
 | | The server's log (default) | Telegram |
 | --- | --- | --- |
-| What you do | nothing | the installer, Section 10.3 |
+| What you do | nothing | the installer, [set up Telegram](#103-set-up-telegram) |
 | How you read a report | `journalctl -u YOUR_APP-secrets-drift` | a message on your phone, and the same journal |
 | What leaves your server | nothing | the server's name, the app's name, the **names** of the secrets that differ, and the time |
 | What can go wrong | you do not look | the token, the network, Telegram itself |
@@ -50,7 +54,7 @@ alone would tell too much, stay with the log.
 **You choose in the installer, or later.** A new installation asks where drift
 reports go. On a host that is already set up, run the installer again and
 choose **2**: it adds Telegram beside your apps and does not open or write any
-of their bundles.
+of their Credstore blobs.
 
 ## 10.3 Set up Telegram
 
@@ -97,9 +101,7 @@ screen shows what to save for the notifier too: its **Credstore blob (base64)**
 and the command to change the token or the chat later,
 `sudo guardian-secrets-open`.
 
-**Names saved by an earlier version.** Before the reports were called `guardian`, the two names were
-`WAECHTER_BOT_TOKEN` and `WAECHTER_CHAT_ID`. A blob saved then keeps working, also after a recovery: the sender reads
-the `GUARDIAN_` names first and falls back to the old ones. When both are in the instance, the new ones win.
+A Credstore blob saved before the reports were called `guardian` still works.
 
 **If an instance called `guardian` is there already** (one of your own, with
 its own sender), the installer does not change its secrets. It says which names
@@ -108,18 +110,18 @@ hook of this chapter that you changed, or that points to another notifier, is
 overwritten only after a `y`. If another hook already sends reports, it says so
 first: two senders mean two messages.
 
-The notifier's name must be free, or be an account made for this, because it can
-read the bot token: a system account without login that the installer made, or
-that has an instance of this pipeline, or is `guardian`. `root`, login users and
-the accounts of the distribution (`www-data`, `lp`, …) are refused.
+The notifier is always called `guardian`, and so is its user. That user can read
+the bot token, so it must be a system account without login. If an account called
+`guardian` exists that is not one, the installer leaves Telegram out and asks you
+to rename it.
 
 **Which chat.** Anyone can write to a bot, so the installer shows the chat's name
 and takes it only after a `y`.
 
 **By hand,** without the installer's guide:
 [`notify/telegram.sh`](../notify/telegram.sh) does the same in steps:
-`sudo sh telegram.sh install [NAME]`, then `sudo ram-only-secrets-telegram
-chat-id`, then the installer as `sudo ./ram-only-secrets-install.sh NAME NAME`
+`sudo sh telegram.sh install`, then `sudo ram-only-secrets-telegram
+chat-id`, then the installer as `sudo ./ram-only-secrets-install.sh guardian guardian`
 with the two lines in the editor.
 
 ## 10.4 Test it
@@ -130,8 +132,7 @@ sudo ram-only-secrets-telegram test
 
 This runs the real path: the drift hook, the user `guardian`, your token.
 Your phone shows a message that begins with `TEST`, and the command says
-`Telegram accepted the message`. If something is wrong, it says what (Section
-10.10) and ends with a status other than 0. To see the text without sending:
+`Telegram accepted the message`. If something is wrong, it says what ([troubleshooting](#1010-troubleshooting)) and ends with a status other than 0. To see the text without sending:
 
 ```bash
 sudo ram-only-secrets-telegram test --dry-run
@@ -157,7 +158,7 @@ sudo myapp-secrets-open
 `sudo myapp-secrets-open` shows the names again and asks what you expected:
 **k) Keep** saves the change with your secrets, **u) Undo** goes back to your
 saved secrets, **l) Look** opens the editor first
-([Section 5.3](INSTALLATION-AND-OPERATION.md#53-day-to-day-operation)).
+([INSTALLATION-AND-OPERATION.md, day-to-day operation](INSTALLATION-AND-OPERATION.md#53-day-to-day-operation)).
 
 When the running `.env` matches again:
 
@@ -201,10 +202,9 @@ has the full lists, and the command at the end always arrives.
   password manager.
 - **A new token** (the old one may be known to someone): ask @BotFather for a
   new one (`/token`, see [BotFather](https://core.telegram.org/bots/features#botfather)),
-  put it in with `sudo guardian-secrets-open`, save, then test (the names above assume the
-  notifier is called `guardian`). Make sure in BotFather that
+  put it in with `sudo guardian-secrets-open`, save, then test. Make sure in BotFather that
   the old token no longer works.
-- **Stop for good:** Section 10.7, and delete the bot in BotFather.
+- **Stop for good:** [remove Telegram again](#107-remove-telegram-again), and delete the bot in BotFather.
 
 ## 10.7 Remove Telegram again
 
@@ -246,10 +246,10 @@ disk is bound to this host's key, but overwriting it costs nothing.
 
 - **Several apps on one server** need nothing more: every drift check on the
   server calls the same hook, and each message names its app.
-- **Several servers** can use the same bot and chat. Do Section 10.3
+- **Several servers** can use the same bot and chat. Do the steps of [set up Telegram](#103-set-up-telegram)
   on each server; each message names its server. Each server holds a copy of
   the token, so a taken-over server can send messages as your bot and read
-  what people write to it. Revoke the token (Section 10.6) then, and set it
+  what people write to it. Revoke the token ([change or revoke the token or the chat](#106-change-or-revoke-the-token-or-the-chat)) then, and set it
   again on the other servers.
 - Telegram limits how fast a bot may write (about one message per second to
   one chat, [FAQ](https://core.telegram.org/bots/faq)). Drift reports are

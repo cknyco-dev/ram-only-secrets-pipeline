@@ -20,9 +20,13 @@ you paste one.
 
 ### The blob, by hand
 
+This is optional: the installer and choice **c** above already check the blob. It is
+for experts who want a second check. In `nano`, save with Ctrl+O and Enter, and
+exit with Ctrl+X.
+
 Whenever you save a base64 blob to your password manager — right after the
-one-time setup (Section 5.2) or right after any `YOUR_APP-secrets-commit`
-(Section 5.3) — verify it's a byte-for-byte match to what's actually live
+one-time setup ([INSTALLATION-AND-OPERATION.md, one-time setup](INSTALLATION-AND-OPERATION.md#52-one-time-setup)) or right after any `YOUR_APP-secrets-commit`
+([INSTALLATION-AND-OPERATION.md, day-to-day operation](INSTALLATION-AND-OPERATION.md#53-day-to-day-operation)) — verify it's a byte-for-byte match to what's actually live
 on disk, not a copy-paste mistake:
 
 ```bash
@@ -54,8 +58,10 @@ actually protecting the currently-live blob, not an older one from before a
 rotation you forgot to re-save.
 
 Once you're done verifying, clear this session's shell history, same as
-everywhere else a real secret has touched a terminal (Sections 5.2 step 10,
-5.3, and 8.2):
+everywhere else a real secret has touched a terminal (step 10 of
+[INSTALLATION-AND-OPERATION.md, one-time setup](INSTALLATION-AND-OPERATION.md#52-one-time-setup),
+[day-to-day operation](INSTALLATION-AND-OPERATION.md#53-day-to-day-operation) and
+[DISASTER-RECOVERY.md, recovery by hand](DISASTER-RECOVERY.md#82-with-the-key--by-hand)):
 
 ```bash
 # bash: history -c && history -w

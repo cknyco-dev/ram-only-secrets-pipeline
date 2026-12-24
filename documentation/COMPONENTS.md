@@ -452,9 +452,33 @@ chmod 600 "$EDIT_FILE"
 # lines as patterns from the file. The running .env's lines are appended
 # below MARK; what is moved above MARK gets committed, the rest is dropped
 # by YOUR_APP-secrets-commit.
-if [ -f "$RUNNING_ENV" ]; then
+# --- plain lib begin ---
+# The running .env lives in a directory the app's user owns, so that user can
+# replace the file with a link to any other file root can read. Never read it
+# by its path: copy it once, through a descriptor opened here, and only if
+# that descriptor is the file at exactly this path (so not a link's target)
+# and is a regular file. Where there is no /proc (the tests on a Mac), a link
+# is refused by the plain test. 0 copied, 1 not a plain file, 2 not there.
+# DEST - writes it to standard output.
+ros_copy_running() { # DEST
+  [ -e "$RUNNING_ENV" ] || [ -L "$RUNNING_ENV" ] || return 2
+  if [ -L "$RUNNING_ENV" ] || [ ! -f "$RUNNING_ENV" ]; then return 1; fi
+  (
+    exec 8< "$RUNNING_ENV" || exit 2
+    if [ -d /proc/self/fd ]; then
+      [ "$(readlink /proc/self/fd/8)" = "$RUNNING_ENV" ] && [ -f /proc/self/fd/8 ] || exit 1
+    fi
+    if [ "$1" = - ]; then cat <&8; else cat <&8 > "$1"; fi
+  ) 2> /dev/null
+}
+ROS_NOT_PLAIN="The running .env is not a plain file. Nothing was read."
+# --- plain lib end ---
+RUN_SNAP="$EDIT_DIR/running"
+if ros_copy_running "$RUN_SNAP"; then RUN_RC=0; else RUN_RC=$?; fi
+if [ "$RUN_RC" -eq 1 ]; then echo "$ROS_NOT_PLAIN" >&2; fi
+if [ "$RUN_RC" -eq 0 ]; then
   RAM_ONLY="$EDIT_DIR/ram-only"
-  grep -Fxv -f "$EDIT_FILE" "$RUNNING_ENV" | grep -v -e '^[[:space:]]*#' -e '^[[:space:]]*$' > "$RAM_ONLY" || true
+  grep -Fxv -f "$EDIT_FILE" "$RUN_SNAP" | grep -v -e '^[[:space:]]*#' -e '^[[:space:]]*$' > "$RAM_ONLY" || true
   env_names() { sed -n 's/^[[:space:]]*\(export[[:space:]][[:space:]]*\)\{0,1\}\([A-Za-z_][A-Za-z0-9_]*\)=.*/\2/p' "$1" | sort -u; }
   has_name() { grep -q "^[[:space:]]*\(export[[:space:]][[:space:]]*\)\{0,1\}$1=" "$2"; }
   ADDED="" CHANGED="" MISSING=""
@@ -462,7 +486,7 @@ if [ -f "$RUNNING_ENV" ]; then
     if has_name "$n" "$EDIT_FILE"; then CHANGED="$CHANGED $n"; else ADDED="$ADDED $n"; fi
   done
   for n in $(env_names "$EDIT_FILE"); do
-    if ! has_name "$n" "$RUNNING_ENV"; then MISSING="$MISSING $n"; fi
+    if ! has_name "$n" "$RUN_SNAP"; then MISSING="$MISSING $n"; fi
   done
   if [ -n "$ADDED$CHANGED$MISSING" ]; then
     echo
@@ -488,6 +512,7 @@ if [ -f "$RUNNING_ENV" ]; then
   fi
   shred -u "$RAM_ONLY"
 fi
+if [ -e "$RUN_SNAP" ]; then shred -u "$RUN_SNAP"; fi
 
 # A warning, never a refusal, if the running .env is on neither a noswap
 # tmpfs nor a ramfs.
@@ -1729,24 +1754,52 @@ fail() {
 # it (Section 4.5).
 "$GUARD" check >/dev/null 2>&1 || fail "the swap guard refuses (run $GUARD check)"
 [ -f "$BLOB" ] || fail "no blob at $BLOB"
-[ -f "$RUNNING_ENV" ] || fail "no running .env at $RUNNING_ENV"
+# --- plain lib begin ---
+# The running .env lives in a directory the app's user owns, so that user can
+# replace the file with a link to any other file root can read. Never read it
+# by its path: copy it once, through a descriptor opened here, and only if
+# that descriptor is the file at exactly this path (so not a link's target)
+# and is a regular file. Where there is no /proc (the tests on a Mac), a link
+# is refused by the plain test. 0 copied, 1 not a plain file, 2 not there.
+# DEST - writes it to standard output.
+ros_copy_running() { # DEST
+  [ -e "$RUNNING_ENV" ] || [ -L "$RUNNING_ENV" ] || return 2
+  if [ -L "$RUNNING_ENV" ] || [ ! -f "$RUNNING_ENV" ]; then return 1; fi
+  (
+    exec 8< "$RUNNING_ENV" || exit 2
+    if [ -d /proc/self/fd ]; then
+      [ "$(readlink /proc/self/fd/8)" = "$RUNNING_ENV" ] && [ -f /proc/self/fd/8 ] || exit 1
+    fi
+    if [ "$1" = - ]; then cat <&8; else cat <&8 > "$1"; fi
+  ) 2> /dev/null
+}
+ROS_NOT_PLAIN="The running .env is not a plain file. Nothing was read."
+# --- plain lib end ---
+# A snapshot, in RAM, root-only: the app's user can replace the file itself.
+RUN_SNAP="${STATE%/*}/${APP}.running"
+mkdir -p "${STATE%/*}"
+trap 'rm -f "$RUN_SNAP"' EXIT
+if ros_copy_running "$RUN_SNAP"; then :; else
+  if [ "$?" -eq 1 ]; then fail "$ROS_NOT_PLAIN"; fi
+  fail "no running .env at $RUNNING_ENV"
+fi
 
 names() { sed -n 's/^[[:space:]]*\(export[[:space:]][[:space:]]*\)\{0,1\}\([A-Za-z_][A-Za-z0-9_]*\)=.*/\2/p' | sort -u; }
 blob() { systemd-creds decrypt --name=YOUR_APP-env "$BLOB" - 2>/dev/null; }
 # The running .env's lines that are not in the blob. The blob's lines reach
 # grep as patterns on a pipe (-f -), never on a command line, where any
 # local user can read them in /proc/PID/cmdline (proc(5)).
-extra() { blob | grep -Fxv -f - "$RUNNING_ENV" | grep -v -e '^[[:space:]]*#' -e '^[[:space:]]*$' || true; }
+extra() { blob | grep -Fxv -f - "$RUN_SNAP" | grep -v -e '^[[:space:]]*#' -e '^[[:space:]]*$' || true; }
 # The blob's lines that are not in the running .env, the running .env's
 # lines as patterns from the file. A name can still be there with another
 # of its values: a blob with KEY=old and KEY=new against a running KEY=old.
-gone() { blob | grep -Fxv -f "$RUNNING_ENV" | grep -v -e '^[[:space:]]*#' -e '^[[:space:]]*$' || true; }
+gone() { blob | grep -Fxv -f "$RUN_SNAP" | grep -v -e '^[[:space:]]*#' -e '^[[:space:]]*$' || true; }
 
 # A failed decrypt would hand grep no patterns and make every line look new.
 blob > /dev/null || fail "cannot decrypt $BLOB"
 
 BLOB_NAMES=$(blob | names | tr '\n' ' ')
-RUN_NAMES=$(names < "$RUNNING_ENV" | tr '\n' ' ')
+RUN_NAMES=$(names < "$RUN_SNAP" | tr '\n' ' ')
 ADDED="" CHANGED="" MISSING=""
 # A name in both files whose lines differ has a different value there. A
 # name only in the blob is missing (below), one only in the running .env

@@ -2,42 +2,233 @@
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 [![systemd](https://img.shields.io/badge/requires-systemd%20%E2%89%A5%20250-blue)](https://systemd.io/CREDENTIALS/)
-[![Platform](https://img.shields.io/badge/platform-Linux-lightgrey)](#requirements)
+[![Platform](https://img.shields.io/badge/platform-Linux-lightgrey)](#what-you-need)
 [![Issues Welcome](https://img.shields.io/badge/issues-welcome-brightgreen)](#contributing)
 [![Maintenance](https://img.shields.io/badge/maintained-yes-brightgreen)](#contributing)
 [![Last commit](https://img.shields.io/github/last-commit/cknyco-dev/ram-only-secrets-pipeline)](https://github.com/cknyco-dev/ram-only-secrets-pipeline/commits)
 [![Open issues](https://img.shields.io/github/issues/cknyco-dev/ram-only-secrets-pipeline)](https://github.com/cknyco-dev/ram-only-secrets-pipeline/issues)
 [![Stars](https://img.shields.io/github/stars/cknyco-dev/ram-only-secrets-pipeline?style=social)](https://github.com/cknyco-dev/ram-only-secrets-pipeline)
 
-Keep application secrets (API keys, tokens, passwords) off persistent disk
-entirely, using `systemd-creds` — no extra daemon, no external
-secrets-manager service, no network dependency at boot. Ciphertext lives on
-disk; the only plaintext copy exists in a `tmpfs` (RAM-backed) directory,
-created fresh at every boot and gone the moment the machine powers off or
-reboots.
+Keep your app's secrets (API keys, tokens, passwords) off the server's disk.
 
-This is a **pattern**, not a hosted product: a systemd unit, two small
-shell helper scripts, one shared swap guard, one optional installer, and
-`systemd-creds` itself (bundled with systemd — nothing else to trust).
-Generic and app-agnostic — drop it in front of any app that reads a
-`.env` file.
+## What it does
+
+Your app reads its secrets from a `.env` file. With this pipeline that file
+exists only in memory (RAM). It is gone when the server is switched off or
+restarted. On the disk there is only the Credstore blob (see
+[What to save](#what-to-save)). After every restart the server builds the file
+again from it, by itself.
+
+You get one command to change a secret later. You can also get a Telegram
+message when something changes your secrets behind your back.
+
+It uses `systemd-creds`, which comes with systemd. There is no extra program
+and no outside service.
 
 ## Table of contents
 
-- [Features](#features)
-- [How it works](#how-it-works)
-- [Requirements](#requirements)
-- [Installation](#installation)
-- [Usage](#usage)
-- [Containers (Docker, Podman)](#containers-docker-podman)
-- [Backup & disaster recovery](#backup--disaster-recovery)
+- [What you need](#what-you-need)
+- [Install](#install)
+- [What to save](#what-to-save)
+- [Change a secret later](#change-a-secret-later)
+- [If you lose the server](#if-you-lose-the-server)
 - [Documentation](#documentation)
-- [Repository layout](#repository-layout)
-- [Security notes](#security-notes)
+- [For experts](#for-experts): [Features](#features), [How it works](#how-it-works),
+  [Technical requirements](#technical-requirements), [Containers](#containers-docker-podman),
+  [Repository layout](#repository-layout), [Security notes](#security-notes)
 - [Contributing](#contributing)
 - [License](#license)
 
-## Features
+## What you need
+
+- A Linux server with **Debian 12 or 13, or Ubuntu 24.04 or 26.04**. These are
+  tested. Fedora and RHEL: not tested yet.
+- Root access (`sudo`).
+- A password manager, for example Bitwarden, 1Password, KeePassXC or pass. The
+  installer stops if you have none yet. During the install you save things in
+  it. Nothing else backs up your secrets: if the server is lost and you saved
+  nothing, the secrets are gone for good
+  ([`BACKUP.md`](documentation/BACKUP.md#71-choosing-a-password-manager)).
+- The user your app runs as. If it does not exist yet, the installer offers to
+  create it.
+- If your app runs in Docker or Podman, read
+  [`CONTAINERS.md`](documentation/CONTAINERS.md) as well. The `.env` file must
+  not reach the container the usual way.
+- **No swap on the server.** Swap is disk space that the server uses as extra
+  memory. It could write your secrets to the disk, so the installer stops while
+  swap is on. Check:
+
+  ```bash
+  cat /proc/swaps
+  ```
+
+  Only the header line should show (`Filename Type Size Used Priority`). If it
+  lists more, switch swap off and keep it off after a restart.
+
+  Ubuntu 24.04 and 26.04 (a swap file, `/swap.img`):
+
+  ```bash
+  sudo swapoff -a && sudo sed -i '/^\/swap.img/s/^/#/' /etc/fstab
+  ```
+
+  Debian 12 and 13 (often a swap partition):
+
+  ```bash
+  sudo swapoff -a && sudo sed -i '/[[:space:]]swap[[:space:]]/s/^/#/' /etc/fstab
+  ```
+
+  Run `cat /proc/swaps` again. Swap that lives in RAM (zram) is allowed; see
+  [Technical requirements](#technical-requirements).
+
+## Install
+
+**First save every secret value in your password manager** (one entry for each).
+The installer does not show them again, and it asks afterwards whether you did.
+
+Then run this on the server, in a terminal. Do not pipe it through `curl | sh`.
+
+```bash
+curl -O https://raw.githubusercontent.com/cknyco-dev/ram-only-secrets-pipeline/main/ram-only-secrets-install.sh
+chmod +x ram-only-secrets-install.sh
+sudo ./ram-only-secrets-install.sh
+```
+
+The installer is a guide. It asks first whether you have a password manager, and
+it checks the server. Then you choose:
+
+1. **Install secrets for an app on this server** (a new installation). It asks
+   where changes to your secrets should be reported (the server's log, or also
+   Telegram), then the app's name and its user, and then your secrets, one at a
+   time.
+   - The **app name** is a short label you choose: small letters, digits, `-`
+     and `_`, for example `myapp`.
+   - The **user** is the account your app runs as.
+   - For each secret it asks for a **name** (letters, digits and `_`, not
+     starting with a digit, for example `API_KEY`) and then its **value**. A
+     value is not shown while you type or paste it. It must be one line.
+2. **Add Telegram reports** to an installation that already exists.
+3. **Recover from saved values**, on a new server. See
+   [If you lose the server](#if-you-lose-the-server).
+
+The installer deletes itself when it is done. To use choice 2 or 3 later,
+download it again with the `curl` command above.
+
+At the end it shows what to save. Its last lines also print two things you must
+do yourself, with your app's real name in them: the command that links your
+app's `.env` file to the secrets
+(`ln -s /run/YOUR_APP-secrets/.env /path/to/your/app/.env`; the installer does
+not run it), and the command that clears your shell history. After you link the
+file, restart your app.
+
+Every step by hand, for experts, without the installer:
+[`INSTALLATION-AND-OPERATION.md`](documentation/INSTALLATION-AND-OPERATION.md#52-one-time-setup).
+It points to `COMPONENTS.md` for the files it makes.
+
+## What to save
+
+The installer's last screen shows the key, the machine ID and the blob. Save them
+in your password manager. The plain values you save yourself, before you type
+them into the installer.
+
+- **Your plain `KEY=value` lines** (the secrets you typed). They work on any new
+  server. Never skip these.
+- **The Secret Encrypting Key** and the server's **machine ID**. Save both once.
+  The installer asks you to paste each one back, and it does not let you skip
+  them. With the key, the machine ID and the blob you open every secret on a new
+  server without typing the values again. Key and blob together decrypt
+  everything: keep them in the password manager, never in a repository. The key
+  is 5,484 characters long, so use a secure note, not a password field. Put the
+  key and the machine ID in one entry that you never replace.
+  Some servers have a TPM2 chip. The last screen says so, and then it shows no
+  key: nothing you save opens your secrets on another server, so keep your plain
+  values ([`BACKUP.md`](documentation/BACKUP.md#75-the-secret-encrypting-key-saving-it-or-not)).
+  You can also check yourself: `systemd-creds has-tpm2`.
+- **The Credstore blob (base64)**: the encrypted copy of your secrets ("blob" for
+  short). It changes every time you save a change, so replace it every time, in
+  an entry of its own. On its own it opens only on the server that made it. If
+  you set up Telegram, there is a second blob, `guardian`, for the bot token and
+  the chat ID: save it too.
+
+To see these again, or to check what you saved: `sudo YOUR_APP-secrets-open`,
+then choice **d** (show) or **c** (check). `YOUR_APP` is your app's name. The
+installer's last screen prints the command with your name in it: copy that one.
+
+## Change a secret later
+
+This is the only command you need to change a secret. Do not call
+`systemd-creds encrypt` by hand: there must be exactly one way that writes the
+Credstore blob. `YOUR_APP` is your app's name; the installer's last screen printed
+the command with your name in it.
+
+```bash
+sudo YOUR_APP-secrets-open
+```
+
+It asks what you want:
+
+```text
+  a) Add or change a secret
+  b) Remove a secret
+  c) Check a saved value
+  d) Show what to save (key, blob, machine ID)
+  e) Open everything in the editor
+  f) Exit
+```
+
+Values are not shown while you type them. When you exit with **f**, it lists
+what changed and asks whether to save. Then **restart your app**, the way you
+normally do it, so it reads the new values.
+
+From a script, without a terminal, `YOUR_APP-secrets-open` prints the editor
+command for the edit copy and `YOUR_APP-secrets-commit` saves it.
+
+If something wrote into the running `.env` since the last save, the names are
+listed first and you choose: keep it (**k**), undo it (**u**), or look (**l**).
+If you did not expect the change, choose **u**.
+
+Saving shows the new Credstore blob (base64). Copy it into your password manager
+at once, and update the entry of a secret that you changed. More:
+[`INSTALLATION-AND-OPERATION.md`](documentation/INSTALLATION-AND-OPERATION.md#53-day-to-day-operation).
+
+## If you lose the server
+
+On a new server, download the installer again (the `curl` command under
+[Install](#install)), run it and choose **3**. It needs the Secret
+Encrypting Key, the machine ID and the blob of each app. If you saved only the
+plain `KEY=value` lines, choose **1** and type them in again. Both ways, step by
+step: [`DISASTER-RECOVERY.md`](documentation/DISASTER-RECOVERY.md).
+
+This pipeline gets secrets off the disk. Backing them up is your job; nothing
+here does it for you.
+
+- [`BACKUP.md`](documentation/BACKUP.md): choosing a password manager, what to
+  store and when, and the key.
+- [`VERIFYING-SAVED-BACKUP.md`](documentation/VERIFYING-SAVED-BACKUP.md): prove
+  that a saved backup decrypts, before you need it.
+- [`DISASTER-RECOVERY.md`](documentation/DISASTER-RECOVERY.md): rebuild on
+  another server.
+
+## Documentation
+
+Read these in this order: this README, then install and operation, backup,
+verifying a backup, recovery. The rest is for later.
+
+| File | Covers |
+| --- | --- |
+| [`documentation/INSTALLATION-AND-OPERATION.md`](documentation/INSTALLATION-AND-OPERATION.md) | The install, step by step, and changing secrets day to day |
+| [`documentation/BACKUP.md`](documentation/BACKUP.md) | Password manager choice, what to store and when, the Secret Encrypting Key |
+| [`documentation/VERIFYING-SAVED-BACKUP.md`](documentation/VERIFYING-SAVED-BACKUP.md) | Proving a saved backup is correct |
+| [`documentation/DISASTER-RECOVERY.md`](documentation/DISASTER-RECOVERY.md) | Rebuilding on a different server |
+| [`documentation/NOTIFICATIONS.md`](documentation/NOTIFICATIONS.md) | Telegram messages: setup, test, change, remove, troubleshooting |
+| [`documentation/CONTAINERS.md`](documentation/CONTAINERS.md) | Docker and Podman: how to hand secrets to a container |
+| [`documentation/ABOUT.md`](documentation/ABOUT.md) | What this is, why it is shaped this way (expert reference) |
+| [`documentation/COMPONENTS.md`](documentation/COMPONENTS.md) | Every file and unit the installer makes (expert reference) |
+
+## For experts
+
+The sections below explain how it works and what it assumes.
+
+### Features
 
 - **No plaintext secrets on persistent disk** — not in the `.env` file
   your app reads, not in a backup snapshot, not in an editor swap file
@@ -45,44 +236,39 @@ Generic and app-agnostic — drop it in front of any app that reads a
   application's own memory, core dumps, the hypervisor) are listed in
   [`documentation/COMPONENTS.md` §4.5](documentation/COMPONENTS.md#45-the-swap-guard-one-check-used-everywhere).
 - **Fresh by construction on every boot** — no stale plaintext copy to
-  forget about; a reboot re-decrypts from the encrypted bundle, nothing
+  forget about; a reboot re-decrypts from the Credstore blob, nothing
   more.
 - **One code path for changes** — helper scripts (`*-secrets-open` /
   `*-secrets-commit`) so there is exactly one way to edit secrets, ever,
   and it always ends by printing a fresh backup blob so that step is
   impossible to skip.
 - **Drift alerts** — if anything writes into the running `.env`, a
-  watcher reports which names now differ from the encrypted bundle, by
+  watcher reports which names now differ from the Credstore blob, by
   name only, never a value, in the journal and through your own hooks
   ([`documentation/COMPONENTS.md` §4.6](documentation/COMPONENTS.md#46-the-drift-check-noticing-what-changed-the-running-env)).
   By default the reports go to the server's log; Telegram messages are
-  optional ([`documentation/NOTIFICATIONS.md`](documentation/NOTIFICATIONS.md), Section 10).
+  optional ([`documentation/NOTIFICATIONS.md`](documentation/NOTIFICATIONS.md)).
 - **Shell-history and scrollback leak protection built in** — every step
   that touches real secret values is designed so nothing lands in
   `.bash_history`/`.zsh_history`, with explicit history-clear prompts
   where it can't be avoided. The secrets unit also clears both history
   files as a boot-time backstop (`documentation/COMPONENTS.md` §4.2) —
-  deliberately **boot-time only**, not continuous: it guarantees nothing
-  from *before* a reboot survives *past* it, for a system where an agent
-  with shell access might start a fresh session right after one, but it
-  does nothing about history accumulating during a single uptime — that
-  gap is what the manual clear-history steps above are still for. Don't
-  "fix" this into a cron job or a continuous watcher without re-reading
-  why it's boot-scoped.
+  deliberately **boot-time only**: nothing from *before* a reboot
+  survives *past* it, but history that builds up during one uptime is
+  what the manual clear-history steps above are for.
 - **Containers need extra care, and this says so** — Docker stores a value
   you hand it with `env_file:`, `environment:` or `-e` in clear text on
   its own disk, and reads `env_file:` only when it creates the container.
-  [Section 9](documentation/CONTAINERS.md) measures each way of handing a
+  [`CONTAINERS.md`](documentation/CONTAINERS.md) measures each way of handing a
   value to a container, and ships a small start script that keeps the
   values in RAM and makes a plain restart enough.
-- **One-command install**, or do every step by hand — both are documented.
+- **One-command install**, or do every step by hand. Both are documented.
 - **Backup is load-bearing, not optional, and this says so plainly** — a
   real comparison of password-manager options, exactly what to store and
   when, and an honest disaster-recovery procedure. Skip the backup step
   and losing the host means losing the secrets, permanently — see
-  [Backup & disaster recovery](#backup--disaster-recovery).
-
-## How it works
+  [If you lose the server](#if-you-lose-the-server).
+### How it works
 
 ```text
 plaintext secrets (root, one-time)
@@ -98,7 +284,7 @@ YOUR_APP_DIR/.env  ->  /run/YOUR_APP-secrets/.env
     |
     v
 application reads .env normally (dotenv, or a program that reads the file itself;
-containers need the extra care of Section 9, not docker compose --env-file)
+containers need the extra care of CONTAINERS.md, not docker compose --env-file)
 ```
 
 > **Placeholder convention**: `YOUR_APP`, `YOUR_APP_USER`, etc. are
@@ -109,11 +295,10 @@ containers need the extra care of Section 9, not docker compose --env-file)
 > with shell redirection) or `__APP__` (collides with Markdown bold
 > syntax).
 
-Full breakdown of each piece — the encrypted bundle, the decrypt-at-boot
+Full breakdown of each piece — the Credstore blob, the decrypt-at-boot
 unit, the env-file symlink, and the two helper scripts in full — in
 [`documentation/COMPONENTS.md`](documentation/COMPONENTS.md).
-
-## Requirements
+### Technical requirements
 
 - **No swap that can reach disk.** `tmpfs` (where the decrypted `.env`
   file lives) is swappable like any other memory, so a swap partition or
@@ -141,19 +326,19 @@ unit, the env-file symlink, and the two helper scripts in full — in
 - On kernels older than 6.4, the application user must be a member of a
   group with the same name (the default for users made by
   `adduser`/`useradd`): on a ramfs, `.env` belongs to root and is readable
-  by that group (`documentation/COMPONENTS.md` Section 4.2).
+  by that group (`documentation/COMPONENTS.md` §4.2).
 - Standard coreutils: `shred`, `base64`, `sha256sum`, `install`, `stat`,
   `readlink`, `timeout` (the drift check's hooks run under it), plus `getent` (from glibc; package `libc-bin` on Debian and
   Ubuntu) and `nano`. GNU coreutils and the Rust uutils that Ubuntu 26.04
   installs by default both work.
-- An unprivileged application user already created, and root/sudo access
-  for the one-time setup.
+- The unprivileged user your app runs as, and root/sudo access for the one-time
+  setup. If the user does not exist, the installer offers to create it.
 
 Check directly rather than assuming:
 
 ```bash
 cat /proc/swaps
-# expect only the header line, or only /dev/zramN lines -- see Requirements above
+# expect only the header line, or only /dev/zramN lines -- see Technical requirements above
 cat /sys/block/zram*/backing_dev 2>/dev/null
 # for each zram device, expect: none
 grep . /sys/kernel/kexec/crash_loaded /sys/kernel/kexec/crash_size \
@@ -170,61 +355,7 @@ which shred base64 sha256sum install stat readlink timeout getent nano
 Missing something? See
 [`documentation/INSTALLATION-AND-OPERATION.md`](documentation/INSTALLATION-AND-OPERATION.md#51-prerequisites)
 for the exact install commands per distro.
-
-## Installation
-
-**Fast path** — the installer walks you through choosing a password
-manager, entering your real secret values in `nano` (never on the command
-line, never in shell history), and confirming each backup step before
-continuing. Run it interactively, not piped through `curl | sh`:
-
-```bash
-curl -O https://raw.githubusercontent.com/cknyco-dev/ram-only-secrets-pipeline/main/ram-only-secrets-install.sh
-chmod +x ram-only-secrets-install.sh
-sudo ./ram-only-secrets-install.sh
-```
-
-Without arguments it is a guide with three choices: a **new installation** (it
-also asks whether drift reports should reach you on Telegram), **Telegram for a
-host that is already set up**, or **recovery** on a new server from the values
-you saved. With `YOUR_APP YOUR_APP_USER` as arguments it installs that one app
-without the questions.
-
-**Manual path** — every step the installer automates, explained and
-runnable by hand, in
-[`documentation/INSTALLATION-AND-OPERATION.md`](documentation/INSTALLATION-AND-OPERATION.md#52-one-time-setup).
-Use this if you want to understand or adapt each step before trusting a
-script to run it for you.
-
-## Usage
-
-Once set up, this is the only workflow you should ever use to change a
-secret — never call `systemd-creds encrypt` by hand again, so there is
-exactly one code path that produces the blob:
-
-```bash
-sudo YOUR_APP-secrets-open
-```
-
-It asks what you want: add or change a secret, remove one, check a saved
-value, show what to save, or open everything in the editor. Values are not
-shown while you type them. When you exit, it lists what changed and asks
-whether to save.
-
-From a script, without a terminal, `YOUR_APP-secrets-open` prints the editor
-command for the edit copy and `YOUR_APP-secrets-commit` saves it.
-
-If something wrote into the running `.env` since the last save, the names are
-listed first and you choose: keep it, undo it, or look. While you change
-something, the plaintext is on its own `noswap` tmpfs and in no core dump
-([`documentation/COMPONENTS.md` §4.4](documentation/COMPONENTS.md#44-the-helper-scripts--the-actual-files-not-just-a-description)).
-
-Saving shows the new Credstore blob (base64) — copy that into your password
-manager immediately. See
-[`documentation/INSTALLATION-AND-OPERATION.md`](documentation/INSTALLATION-AND-OPERATION.md#53-day-to-day-operation)
-for the full explanation of why it's structured this way.
-
-## Containers (Docker, Podman)
+### Containers (Docker, Podman)
 
 **Do not hand the values to a container with `env_file:`, `environment:`,
 `-e` or `--env-file`.** Docker keeps those values in clear text in the
@@ -233,62 +364,15 @@ an `env_file:` only when it creates the container, so a restart keeps the
 old values. Either one breaks what this pipeline promises, and
 `docker inspect` shows it. What to do instead, a check you can run in a
 minute, and the exact limits:
-[`documentation/CONTAINERS.md`](documentation/CONTAINERS.md) (Section 9).
+[`documentation/CONTAINERS.md`](documentation/CONTAINERS.md).
 
 In short: mount the RAM folder `/run/YOUR_APP-secrets` into the container
 read-only, and start the program through
 [`docker/with-secrets.sh`](docker/with-secrets.sh), which reads the file
 at every start. After a commit, a small hook in
 `/etc/ram-only-secrets/commit.d/` can restart the container for you
-(Section 9.9).
-
-## Backup & disaster recovery
-
-> **Save these in your password manager — the installer's last screen shows
-> them.**
->
-> - **The plain `KEY=value` lines** (typed during setup, and again on every
->   edit). They work on any new server. **Never skip these.**
-> - **The Credstore blob (base64)**, printed after every commit. On its own it
->   opens only on the server that made it.
-> - **The Secret Encrypting Key** and the server's **machine ID**, once. With
->   them and the blob you open every secret on a new server without typing the
->   values again (the installer's choice 3). Key and blob together decrypt
->   everything, so keep them in the password manager, never in a repository. You may skip the key. On a server
->   with a TPM2 chip this path does not exist
->   ([`BACKUP.md` §7.5](documentation/BACKUP.md#75-the-secret-encrypting-key-saving-it-or-not)).
-> - **The one command** to change values later, and to check or see what you
->   saved: `sudo YOUR_APP-secrets-open`.
-
-This pipeline gets secrets off disk; backing them up is a separate,
-explicit responsibility — nothing here does it for you automatically.
-
-- [`documentation/BACKUP.md`](documentation/BACKUP.md) — choosing a
-  password manager, what to store there and when, and the tradeoffs of
-  also backing up the host's own encryption key.
-- [`documentation/VERIFYING-SAVED-BACKUP.md`](documentation/VERIFYING-SAVED-BACKUP.md)
-  — proving a saved backup actually decrypts correctly, before you need it
-  for real.
-- [`documentation/DISASTER-RECOVERY.md`](documentation/DISASTER-RECOVERY.md)
-  — rebuilding on a different server, both with and without the Secret
-  Encrypting Key.
-
-## Documentation
-
-| File | Covers |
-| --- | --- |
-| [`documentation/ABOUT.md`](documentation/ABOUT.md) | What this is, why it's shaped this way, and the full architecture |
-| [`documentation/COMPONENTS.md`](documentation/COMPONENTS.md) | The encrypted bundle, the decrypt-at-boot unit, the env-file symlink, the two helper scripts, and the swap guard (full source) |
-| [`documentation/INSTALLATION-AND-OPERATION.md`](documentation/INSTALLATION-AND-OPERATION.md) | Prerequisites, one-time setup (manual and via the installer), and day-to-day secret rotation |
-| [`documentation/CONTAINERS.md`](documentation/CONTAINERS.md) | Docker and Podman: where each way of handing over a value ends up, a check to run yourself, the start script, the commit hook, limits, migration |
-| [`documentation/NOTIFICATIONS.md`](documentation/NOTIFICATIONS.md) | Drift reports: the server's log (default) or Telegram, setup, test, change, remove, troubleshooting |
-| [`documentation/VERIFYING-SAVED-BACKUP.md`](documentation/VERIFYING-SAVED-BACKUP.md) | Proving a saved backup is actually correct |
-| [`documentation/BACKUP.md`](documentation/BACKUP.md) | Password manager choice, what to store and when, saving the Secret Encrypting Key |
-| [`documentation/DISASTER-RECOVERY.md`](documentation/DISASTER-RECOVERY.md) | Rebuilding on a different server |
-
-Read them in the order listed on a first pass — each assumes the last.
-
-## Repository layout
+([`CONTAINERS.md`](documentation/CONTAINERS.md#99-after-a-commit-restart-the-container-with-a-hook)).
+### Repository layout
 
 ```
 .
@@ -323,8 +407,7 @@ Read them in the order listed on a first pass — each assumes the last.
     ├── BACKUP.md
     └── DISASTER-RECOVERY.md
 ```
-
-## Security notes
+### Security notes
 
 - **The RAM-only guarantee assumes no swap can reach disk, full stop.**
   `tmpfs` is swappable like any other memory. With a swap partition or
@@ -332,7 +415,7 @@ Read them in the order listed on a first pass — each assumes the last.
   pressure, which is exactly the disk exposure this pipeline exists to
   prevent, just relocated. zram swap passes only without a writeback
   device and only while kdump is off. There is no override flag for this
-  anywhere in the pipeline; see [Requirements](#requirements) and
+  anywhere in the pipeline; see [Technical requirements](#technical-requirements) and
   [`documentation/ABOUT.md`](documentation/ABOUT.md#2-why-this-shape).
 - **The swap check is a point-in-time check.** It runs at install, at
   every boot and before every edit and commit, not continuously. The
@@ -345,13 +428,13 @@ Read them in the order listed on a first pass — each assumes the last.
 - The swap rules have tests: `sh tests/run.sh` runs them against fixture
   `/proc` and `/sys` trees, unprivileged, on any POSIX shell. They don't
   exercise a real mount or a real boot; check those on the host.
-  `sh tests/docker.sh` runs the container checks of Section 9 against a
+  `sh tests/docker.sh` runs the container checks of `CONTAINERS.md` against a
   real Docker engine, with made-up values only; it skips itself when no
   engine is reachable.
 - Review the installer and every generated unit/script before running
   them as root, the same as you would with any script you didn't write
   yourself.
-- The encrypted bundle (`/etc/credstore.encrypted/YOUR_APP-env`) is safe to
+- The Credstore blob (`/etc/credstore.encrypted/YOUR_APP-env`) is safe to
   leave on this server's disk: it is ciphertext bound to the host's own key.
   Do not commit it to a repository: with the Secret Encrypting Key it opens,
   and a repository never forgets

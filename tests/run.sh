@@ -663,6 +663,8 @@ expect "Section 5.5 drops a leftover edit tmpfs only when no edit is in progress
 render() {
   {
     echo "APP=${4:-myapp} APP_USER=myuser APP_UID=1001 APP_HOME=/home/myuser"
+    # the scripts carry the plain-copy function, as the installer puts it in
+    echo "PLAIN_LIB=\$(sed -n '/^# --- plain lib begin ---\$/,/^# --- plain lib end ---\$/p' '$INSTALLER')"
     echo "cat <<$2"
     awk -v s="$1" -v e="$2" 'f && $0 == e {exit} f {print} $0 == s {f=1}' "$INSTALLER"
     echo "$2"
@@ -710,11 +712,12 @@ expect "rendered -secrets-open no longer copies the running .env" \
 expect "rendered -secrets-open and -commit use the same marker line" \
   [ "$(grep '^MARK=' "$T/open")" = "$(grep '^MARK=' "$T/commit")" ]
 expect "rendered -secrets-open never puts a blob value on a command line" \
-  grep -qF 'grep -Fxv -f "$EDIT_FILE" "$RUNNING_ENV"' "$T/open"
+  grep -qF 'grep -Fxv -f "$EDIT_FILE" "$RUN_SNAP"' "$T/open"
 
 # The comparison block of -secrets-open, run against fixture files: names
 # only on screen, the running .env's extra lines below the marker.
-awk '/^if \[ -f "[$]RUNNING_ENV" \]; then$/ {f=1} f {print} f && /^fi$/ {exit}' "$T/open" > "$T/cmp.sh"
+awk '/^RUN_SNAP=/ {f=1} f {print} f && /^if \[ -e "[$]RUN_SNAP" \]/ {exit}' "$T/open" > "$T/cmp.sh"
+sed -n '/^# --- plain lib begin ---$/,/^# --- plain lib end ---$/p' "$INSTALLER" > "$T/plain.sh"
 mkdir -p "$T/ed"
 printf 'A_KEY=val-aaaa\nB_KEY=val-bbbb\nC_KEY=val-cccc\n' > "$T/ed/env.edit"
 printf 'A_KEY=val-aaaa\nB_KEY=val-CHANGED\n# a comment\n\nNEW_KEY=val-nnnn\n' > "$T/running.env"
@@ -724,6 +727,7 @@ cmp_run() {
   EDIT_DIR=$T/ed EDIT_FILE=$T/ed/env.edit RUNNING_ENV=$T/running.env
   MARK=$(sed -n "s/^MARK='\(.*\)'$/\1/p" "$T/open")
   shred() { shift; rm -f "$@"; }  # shred is not on every test host
+  . "$T/plain.sh"
   . "$T/cmp.sh"
 }
 t "-secrets-open lists differing names, never values" 0 "*only in the running .env:*NEW_KEY*different value in the running:*B_KEY*not in the running .env (kept):*C_KEY*" cmp_run
@@ -790,7 +794,7 @@ expect "rendered -secrets-drift clears coredump_filter before it decrypts" \
 expect "rendered -secrets-drift runs the swap guard before it decrypts" \
   line_before "$T/drift" '^"[$]GUARD" check ' '^blob > /dev/null'
 expect "rendered -secrets-drift reads the blob's lines as patterns from a pipe" \
-  grep -qF 'blob | grep -Fxv -f - "$RUNNING_ENV"' "$T/drift"
+  grep -qF 'blob | grep -Fxv -f - "$RUN_SNAP"' "$T/drift"
 expect "drift .path watches the running .env" grep -qx 'PathChanged=/run/myapp-secrets/.env' "$T/drift.path"
 expect "drift .path is set up after the noswap tmpfs is mounted" grep -qx 'After=myapp-secrets.service' "$T/drift.path"
 expect "drift .path starts the drift service" grep -qx 'Unit=myapp-secrets-drift.service' "$T/drift.path"
@@ -906,6 +910,13 @@ if [ "$(uname -s)" = Linux ]; then
   printf 'NEW_KEY=val-nnnn\n' >> "$D/running.env"
   chmod 777 "$D/hooks/50-record"
   t "drift: a hook others can write to is skipped" 0 "*skipping hook*" drift_run
+  # the app's user can replace the running .env with a link to any other file
+  chmod 755 "$D/hooks"; : > "$D/calls"
+  printf 'OTHER_SECRET=made-up-other-value\nA_KEY=val-aaaa\n' > "$D/other.env"
+  rm -f "$D/running.env"; ln -s "$D/other.env" "$D/running.env"
+  t "drift: a link as the running .env is refused, and nothing of it is read" 1 "*error: The running .env is not a plain file. Nothing was read.*" drift_run
+  expect "drift: no name of the other file is reported" not_grep -F OTHER_SECRET "$T/out"
+  expect "drift: no copy of it is left" [ ! -e "$D/state/myapp.running" ]
   expect "drift: the skipped hook did not run" [ -z "$(calls)" ]
   chmod 755 "$D/hooks/50-record"
 else
@@ -1397,7 +1408,7 @@ mv "$SB/credential.secret" "$SB/key.gone"
 t "save block: a missing key file is one clear line, the install goes on" 0 "*$SB/credential.secret is not there or cannot be read: nothing to save*2) Credstore blob*sudo myapp-secrets-open*" sb save.tty "$BLOB" '\n\n'
 mv "$SB/key.gone" "$SB/credential.secret"
 expect "save block: redirects only to /dev/null or the error stream" \
-  [ "$(sed -e 's/2> *\/dev\/null//g' -e 's/>&2//g' "$T/save.sh" | grep -v '^[[:space:]]*#' | grep -v 'sha256sum < "[$]1" > "[$]UNSAVED_MARK"' | grep -v 'sha256sum < "[$]KEY_FILE" > "[$]KEY_MARK"' | grep -c '>')" = 0 ]
+  [ "$(sed -e 's/2> *\/dev\/null//g' -e 's/>&2//g' "$T/save.sh" | grep -v '^[[:space:]]*#' | grep -v 'sha256sum < "[$]1" > "[$]UNSAVED_MARK"' | grep -v 'sha256sum < "[$]KEY_FILE" > "[$]KEY_MARK"' | grep -v 'cat <&8 > "[$]1"' | grep -c '>')" = 0 ]
 expect "save block is the last thing before the installer removes itself" \
   line_before "$INSTALLER" '^ *save_block "/etc/credstore[.]encrypted/[$][{]APP[}]-env" "[$]APP" "[$]APP_USER"$' '^# --- Self-delete'
 expect "installer: NOT FINISHED is the very last thing it prints" [ "$(tail -n 1 "$INSTALLER")" = not_finished ]
@@ -1421,8 +1432,8 @@ expect "rendered -secrets-commit is silent when the dialog calls it" \
 MD=$T/menu; mkdir -p "$MD"
 # md INPUT CODE: run CODE with EDIT_FILE and ORIG in place, INPUT on stdin
 # shellcheck disable=SC2034,SC1091 # the variables the dialog's functions read
-md() { printf '%b' "$1" | ( LC_ALL=C; export LC_ALL; EDIT_FILE=$MD/env; ORIG=$MD/orig; RUNNING_ENV=$MD/running; . "$T/menu.sh"; eval "$2" ); }
-reset_env() { printf '# my comment\nA_KEY=one\nexport B_KEY="two words"\n\nC_KEY=three\n' > "$MD/env"; cp "$MD/env" "$MD/orig"; rm -f "$MD/running"; }
+md() { printf '%b' "$1" | ( LC_ALL=C; export LC_ALL; EDIT_FILE=$MD/env; ORIG=$MD/orig; RUNNING_ENV=$MD/run.env; . "$T/menu.sh"; eval "$2" ); }
+reset_env() { printf '# my comment\nA_KEY=one\nexport B_KEY="two words"\n\nC_KEY=three\n' > "$MD/env"; cp "$MD/env" "$MD/orig"; rm -f "$MD/running" "$MD/run.env"; }
 reset_env
 # shellcheck disable=SC2016 # the values are meant literally
 ODD=' sp ace "quote" '"'"'single'"'"' #hash $HOME `id` a=b back\\slash \\n end '
@@ -1468,8 +1479,52 @@ reset_env; printf 'x\n#### myapp-secrets-open: everything from this line down is
 t "dialog: lines below the marker are not listed" 0 "A_KEY B_KEY C_KEY " md '' 'names_of "$EDIT_FILE" | tr "\n" " "'
 t "dialog: and stay where they are when a secret is added" 0 "*Added*" md 'Y\n1\n' 'add_secret "Name: "'
 expect "dialog: the new secret is above the marker" line_before "$MD/env" '^Y=1$' '^#### '
-reset_env; printf 'A_KEY=one\nexport B_KEY="two words"\nC_KEY=x\nE=5\n' > "$MD/running"
+reset_env; printf 'A_KEY=one\nexport B_KEY="two words"\nC_KEY=x\nE=5\n' > "$MD/run.env"
 t "dialog: drift is found by name: new, other value, missing" 0 "new= E;other= C_KEY;missing=;" md '' 'drift_names; printf "new=%s;other=%s;missing=%s;" "$D_NEW" "$D_OTHER" "$D_MISSING"'
+# the running .env can be replaced by the app's user: never read through a link
+OTHER=$MD/other.env; printf 'OTHER_SECRET=made-up-other-value\nA_KEY=one\n' > "$OTHER"
+printf 'A_KEY=one\n' > "$MD/plain.env"
+t "plain copy: a plain file is copied" 0 "" md '' 'RUNNING_ENV=$MD/plain.env; ros_copy_running "$MD/snap"'
+expect "plain copy: with all its lines" [ "$(cat "$MD/snap")" = 'A_KEY=one' ]
+rm -f "$MD/snap"
+t "plain copy: a file that is not there is 2" 2 "" md '' 'RUNNING_ENV=$MD/none.env; ros_copy_running "$MD/snap"'
+mkdir -p "$MD/dir.env"
+t "plain copy: a directory is refused" 1 "" md '' 'RUNNING_ENV=$MD/dir.env; ros_copy_running "$MD/snap"'
+ln -sf "$OTHER" "$MD/link.env"
+t "plain copy: a link is refused" 1 "" md '' 'RUNNING_ENV=$MD/link.env; ros_copy_running "$MD/snap"'
+ln -sf "$MD/nowhere" "$MD/dangling.env"
+t "plain copy: a link to nothing is refused too" 1 "" md '' 'RUNNING_ENV=$MD/dangling.env; ros_copy_running "$MD/snap"'
+expect "plain copy: and nothing was written for them" [ ! -e "$MD/snap" ]
+reset_env; ln -s "$OTHER" "$MD/run.env"
+t "dialog: a link as the running .env: said in plain words, no drift" 0 "*The running .env is not a plain file. Nothing was read.*new=;other=;missing=;" md '' 'drift_names; printf "new=%s;other=%s;missing=%s;" "$D_NEW" "$D_OTHER" "$D_MISSING"'
+t "dialog: and Keep has nothing to copy" 0 "*done*" md 'k\n' 'handle_drift; echo done'
+expect "dialog: nothing of the other file reached the saved secrets" not_grep -F made-up-other-value "$MD/env"
+expect "dialog: and the saved secrets are as they were" cmp -s "$MD/env" "$MD/orig"
+# running_is_saved: a link to a file that equals the saved secrets is no proof
+RS=$T/rs-bin; mkdir -p "$RS"
+printf '#!/bin/sh\nexit 0\n' > "$RS/systemctl"; printf '#!/bin/sh\ncat "${3%%.enc}.plain"\n' > "$RS/systemd-creds"; chmod 755 "$RS/systemctl" "$RS/systemd-creds"
+printf 'A_KEY=one\n' > "$MD/blob.plain"; : > "$MD/blob.enc"
+rm -f "$MD/run.env"; cp "$MD/blob.plain" "$MD/run.env"
+t "running_is_saved: a plain file with the saved lines is saved" 0 "" md '' 'PATH=$RS:$PATH; BLOB=$MD/blob.enc; running_is_saved'
+rm -f "$MD/run.env"; ln -s "$MD/blob.plain" "$MD/run.env"
+t "running_is_saved: a link to a file with the saved lines is no proof" 1 "" md '' 'PATH=$RS:$PATH; BLOB=$MD/blob.enc; running_is_saved'
+t "running_is_saved: also when the edit folder is gone, as after a commit" 0 "" md '' 'rm -f "$MD/run.env"; cp "$MD/blob.plain" "$MD/run.env"; EDIT_FILE=$MD/gone/env; PATH=$RS:$PATH; BLOB=$MD/blob.enc; running_is_saved'
+t "running_is_saved: a changed running file is not saved" 1 "" md '' 'printf "A_KEY=other\n" > "$MD/run.env"; PATH=$RS:$PATH; BLOB=$MD/blob.enc; running_is_saved'
+# Keep: a quoted value over several lines is not joined from the new first line and the old rest
+reset_env; rm -f "$MD/run.env"
+printf 'A_KEY=one\nCERT="new1\nnew2"\nSIMPLE=changed\n' > "$MD/run.env"
+printf 'A_KEY=one\nCERT="old1\nold2"\nSIMPLE=first\n' > "$MD/env"; cp "$MD/env" "$MD/orig"
+t "dialog: Keep: a value over two lines is sent to the editor, not joined" 0 "*These have several lines, so they are not copied here: CERT*" md 'k\n' 'open_editor() { :; }; handle_drift'
+expect "dialog: and a one-line change is kept all the same" grep -qx 'SIMPLE=changed' "$MD/env"
+expect "dialog: and the saved two lines stay as they were" [ "$(sed '/^#### /,$d' "$MD/env" | sed -n '/^CERT=/,/^old2/p')" = "$(printf 'CERT="old1\nold2"')" ]
+expect "dialog: no line above the marker holds the new start" [ "$(sed '/^#### /,$d' "$MD/env" | grep -c 'new1')" = 0 ]
+expect "dialog: and the running lines are below the marker, for the editor" [ "$(sed -n '/^#### /,$p' "$MD/env" | grep -c 'new1')" = 1 ]
+# a plain running value against saved lines that go on over two lines
+reset_env; rm -f "$MD/run.env"; printf 'A_KEY=one\nCERT=plain\n' > "$MD/run.env"
+printf 'A_KEY=one\nCERT="old1\nold2"\n' > "$MD/env"; cp "$MD/env" "$MD/orig"
+t "dialog: Keep: saved lines over two lines are not cut by a one-line value" 0 "*These have several lines*CERT*" md 'k\n' 'open_editor() { :; }; handle_drift'
+expect "dialog: and they are still two lines" grep -qx 'old2"' "$MD/env"
+reset_env; rm -f "$MD/run.env"
 t "dialog: one character is singular" 0 "*Added: ONE (1 character)*" md 'ONE\nx\n' 'add_secret "Name: "'
 for v in sk_live_4eC39HqLjWZzp9aBcDeF AbCd1234 ABCDEFGHIJKLMNOPQRSTUVWXYZABCDEFGHIJKLMNO; do
   t "dialog: '$v' looks like a value: not taken without a y, not repeated" 1 "*looks like a value*" md "$v\n\n" 'add_secret "Name: "'
@@ -1692,8 +1747,14 @@ expect "telegram chat-id without instance: the pasted token is in no argument" n
 expect "telegram chat-id without instance: the pasted token is not printed" not_grep -F "$TOK" "$T/out"
 expect "telegram chat-id without instance: stores nothing" [ ! -e "$N/env" ]
 t "telegram chat-id without instance: refuses what is no token" 3 "*you pasted*is not a bot token*" tg_ask 'x"y'
-expect "telegram chat-id: hides the typing and restores the terminal" \
-  [ "$(grep -c -e 'stty -echo' -e "trap 'stty echo' EXIT" "$NT")" = 2 ]
+expect "telegram chat-id: hides the typing and restores the exact terminal state" \
+  sh -c "grep -qF 'rh_tty=\$(stty -g' '$NT' && grep -qF 'stty -echo' '$NT' && grep -qF 'trap '\\''stty \"\$rh_tty\"'\\'' EXIT' '$NT'"
+t "telegram install: from a pipe it refuses, with one plain sentence" 3 "*Could not read this script*not from a pipe*" sh -c 'sh -s install < "$1"' _ "$NT"
+expect "telegram install: and the shell was not copied anywhere" [ ! -e /usr/local/sbin/ram-only-secrets-telegram.sh ]
+expect "installer: the core-dump filter is set at the start, before any answer is read" \
+  line_before "$INSTALLER" '^if \[ -e "/proc/[$][$]/coredump_filter" \]; then echo 0 > "/proc/[$][$]/coredump_filter"; fi$' '^read -r PM_CHOSEN$'
+expect "telegram chat-id: and no stty at all where stty fails" \
+  sh -c "grep -qF 'if [ -t 0 ] && rh_tty=' '$NT'"
 tg_env
 t "telegram chat-id: lists each chat ID once" 0 "*GUARDIAN_CHAT_ID*-100777 (channel)
 4242 (private)" tg chat-id-read

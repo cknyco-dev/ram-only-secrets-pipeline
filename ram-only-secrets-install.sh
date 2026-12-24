@@ -36,6 +36,12 @@ if [ "$(id -u)" -ne 0 ]; then
   exit 1
 fi
 
+# No plaintext in a core dump of this script or of anything it starts: a
+# coredump_filter of 0 leaves memory out of any dump, and every child inherits
+# it. Set here, once, before any value is read. A subshell cannot do this for
+# itself: its $$ is still this process's.
+if [ -e "/proc/$$/coredump_filter" ]; then echo 0 > "/proc/$$/coredump_filter"; fi
+
 # This script reads confirmations and opens nano -- neither works correctly
 # piped through something like "curl ... | sudo sh". Worse than just
 # failing: a piped invocation can make `read` consume bytes from the same
@@ -872,6 +878,7 @@ if ! grep -q '^ros_main()' "$GUARD" || ! sh -n "$GUARD"; then
 fi
 chmod 750 "$GUARD"
 made "Installed $GUARD"
+PLAIN_LIB=$(sed -n '/^# --- plain lib begin ---$/,/^# --- plain lib end ---$/p' "$ros_src")
 MENU="/usr/local/sbin/${APP}-secrets-menu"
 {
   printf '#!/bin/sh\n# Written by ram-only-secrets-install.sh: the dialog of sudo %s-secrets-open.\nset -eu\nAPP=%s\n' "$APP" "$APP"
@@ -971,9 +978,13 @@ chmod 600 "\$EDIT_FILE"
 # lines as patterns from the file. The running .env's lines are appended
 # below MARK; what is moved above MARK gets committed, the rest is dropped
 # by ${APP}-secrets-commit.
-if [ -f "\$RUNNING_ENV" ]; then
+${PLAIN_LIB}
+RUN_SNAP="\$EDIT_DIR/running"
+if ros_copy_running "\$RUN_SNAP"; then RUN_RC=0; else RUN_RC=\$?; fi
+if [ "\$RUN_RC" -eq 1 ]; then echo "\$ROS_NOT_PLAIN" >&2; fi
+if [ "\$RUN_RC" -eq 0 ]; then
   RAM_ONLY="\$EDIT_DIR/ram-only"
-  grep -Fxv -f "\$EDIT_FILE" "\$RUNNING_ENV" | grep -v -e '^[[:space:]]*#' -e '^[[:space:]]*\$' > "\$RAM_ONLY" || true
+  grep -Fxv -f "\$EDIT_FILE" "\$RUN_SNAP" | grep -v -e '^[[:space:]]*#' -e '^[[:space:]]*\$' > "\$RAM_ONLY" || true
   env_names() { sed -n 's/^[[:space:]]*\(export[[:space:]][[:space:]]*\)\{0,1\}\([A-Za-z_][A-Za-z0-9_]*\)=.*/\2/p' "\$1" | sort -u; }
   has_name() { grep -q "^[[:space:]]*\(export[[:space:]][[:space:]]*\)\{0,1\}\$1=" "\$2"; }
   ADDED="" CHANGED="" MISSING=""
@@ -981,7 +992,7 @@ if [ -f "\$RUNNING_ENV" ]; then
     if has_name "\$n" "\$EDIT_FILE"; then CHANGED="\$CHANGED \$n"; else ADDED="\$ADDED \$n"; fi
   done
   for n in \$(env_names "\$EDIT_FILE"); do
-    if ! has_name "\$n" "\$RUNNING_ENV"; then MISSING="\$MISSING \$n"; fi
+    if ! has_name "\$n" "\$RUN_SNAP"; then MISSING="\$MISSING \$n"; fi
   done
   if [ -n "\$ADDED\$CHANGED\$MISSING" ]; then
     echo
@@ -1007,6 +1018,7 @@ if [ -f "\$RUNNING_ENV" ]; then
   fi
   shred -u "\$RAM_ONLY"
 fi
+if [ -e "\$RUN_SNAP" ]; then shred -u "\$RUN_SNAP"; fi
 
 # A warning, never a refusal, if the running .env is on neither a noswap
 # tmpfs nor a ramfs.
@@ -1319,24 +1331,32 @@ fail() {
 # it (Section 4.5).
 "\$GUARD" check >/dev/null 2>&1 || fail "the swap guard refuses (run \$GUARD check)"
 [ -f "\$BLOB" ] || fail "no blob at \$BLOB"
-[ -f "\$RUNNING_ENV" ] || fail "no running .env at \$RUNNING_ENV"
+${PLAIN_LIB}
+# A snapshot, in RAM, root-only: the app's user can replace the file itself.
+RUN_SNAP="\${STATE%/*}/\${APP}.running"
+mkdir -p "\${STATE%/*}"
+trap 'rm -f "\$RUN_SNAP"' EXIT
+if ros_copy_running "\$RUN_SNAP"; then :; else
+  if [ "\$?" -eq 1 ]; then fail "\$ROS_NOT_PLAIN"; fi
+  fail "no running .env at \$RUNNING_ENV"
+fi
 
 names() { sed -n 's/^[[:space:]]*\(export[[:space:]][[:space:]]*\)\{0,1\}\([A-Za-z_][A-Za-z0-9_]*\)=.*/\2/p' | sort -u; }
 blob() { systemd-creds decrypt --name=${APP}-env "\$BLOB" - 2>/dev/null; }
 # The running .env's lines that are not in the blob. The blob's lines reach
 # grep as patterns on a pipe (-f -), never on a command line, where any
 # local user can read them in /proc/PID/cmdline (proc(5)).
-extra() { blob | grep -Fxv -f - "\$RUNNING_ENV" | grep -v -e '^[[:space:]]*#' -e '^[[:space:]]*\$' || true; }
+extra() { blob | grep -Fxv -f - "\$RUN_SNAP" | grep -v -e '^[[:space:]]*#' -e '^[[:space:]]*\$' || true; }
 # The blob's lines that are not in the running .env, the running .env's
 # lines as patterns from the file. A name can still be there with another
 # of its values: a blob with KEY=old and KEY=new against a running KEY=old.
-gone() { blob | grep -Fxv -f "\$RUNNING_ENV" | grep -v -e '^[[:space:]]*#' -e '^[[:space:]]*\$' || true; }
+gone() { blob | grep -Fxv -f "\$RUN_SNAP" | grep -v -e '^[[:space:]]*#' -e '^[[:space:]]*\$' || true; }
 
 # A failed decrypt would hand grep no patterns and make every line look new.
 blob > /dev/null || fail "cannot decrypt \$BLOB"
 
 BLOB_NAMES=\$(blob | names | tr '\n' ' ')
-RUN_NAMES=\$(names < "\$RUNNING_ENV" | tr '\n' ' ')
+RUN_NAMES=\$(names < "\$RUN_SNAP" | tr '\n' ' ')
 ADDED="" CHANGED="" MISSING=""
 # A name in both files whose lines differ has a different value there. A
 # name only in the blob is missing (below), one only in the running .env
@@ -1735,6 +1755,27 @@ blob_kind() {
   esac
 }
 
+# --- plain lib begin ---
+# The running .env lives in a directory the app's user owns, so that user can
+# replace the file with a link to any other file root can read. Never read it
+# by its path: copy it once, through a descriptor opened here, and only if
+# that descriptor is the file at exactly this path (so not a link's target)
+# and is a regular file. Where there is no /proc (the tests on a Mac), a link
+# is refused by the plain test. 0 copied, 1 not a plain file, 2 not there.
+# DEST - writes it to standard output.
+ros_copy_running() { # DEST
+  [ -e "$RUNNING_ENV" ] || [ -L "$RUNNING_ENV" ] || return 2
+  if [ -L "$RUNNING_ENV" ] || [ ! -f "$RUNNING_ENV" ]; then return 1; fi
+  (
+    exec 8< "$RUNNING_ENV" || exit 2
+    if [ -d /proc/self/fd ]; then
+      [ "$(readlink /proc/self/fd/8)" = "$RUNNING_ENV" ] && [ -f /proc/self/fd/8 ] || exit 1
+    fi
+    if [ "$1" = - ]; then cat <&8; else cat <&8 > "$1"; fi
+  ) 2> /dev/null
+}
+ROS_NOT_PLAIN="The running .env is not a plain file. Nothing was read."
+# --- plain lib end ---
 # --- values lib end ---
 RESTORE_URL=https://github.com/cknyco-dev/ram-only-secrets-pipeline/blob/main/documentation/DISASTER-RECOVERY.md
 
@@ -2141,8 +2182,10 @@ save_changes() {
   SAVE_FROM=
 }
 running_is_saved() {
+  # compared by checksum through pipes: after a commit the edit folder is gone
   systemctl is-active --quiet "$APP-secrets.service" &&
-    systemd-creds decrypt --name="$APP-env" "$BLOB" - 2>/dev/null | cmp -s - "$RUNNING_ENV"
+    ros_copy_running /dev/null &&
+    [ "$(ros_copy_running - | sha256sum)" = "$(systemd-creds decrypt --name="$APP-env" "$BLOB" - 2>/dev/null | sha256sum)" ]
 }
 unsaved_now() { [ -r "$UNSAVED_MARK" ] && [ "$(cat "$UNSAVED_MARK")" = "$(sha256sum < "$BLOB")" ]; }
 
@@ -2206,18 +2249,41 @@ open_editor() {
 # Finding drift: the running .env differs from the saved secrets. Names only.
 drift_names() { # sets D_NEW D_OTHER D_MISSING D_SUM
   D_NEW='' D_OTHER='' D_MISSING='' D_SUM=''
-  [ -f "$RUNNING_ENV" ] || return 0
-  for n in $(names_of "$RUNNING_ENV"); do
-    value_in "$RUNNING_ENV" "$n"
+  RUN_SNAP=${EDIT_FILE%/*}/running
+  if ros_copy_running "$RUN_SNAP"; then dn_rc=0; else dn_rc=$?; fi
+  if [ "$dn_rc" -eq 1 ] && [ -z "${RUN_SAID:-}" ]; then echo "$ROS_NOT_PLAIN"; RUN_SAID=1; fi
+  [ "$dn_rc" -eq 0 ] || return 0
+  for n in $(names_of "$RUN_SNAP"); do
+    value_in "$RUN_SNAP" "$n"
     new=$VAL
     if ! value_in "$ORIG" "$n"; then D_NEW="$D_NEW $n"
     elif [ "$VAL" != "$new" ]; then D_OTHER="$D_OTHER $n"; fi
   done
   for n in $(names_of "$ORIG"); do
-    value_in "$RUNNING_ENV" "$n" || D_MISSING="$D_MISSING $n"
+    value_in "$RUN_SNAP" "$n" || D_MISSING="$D_MISSING $n"
   done
   VAL='' new=''
-  [ -z "$D_NEW$D_OTHER$D_MISSING" ] || D_SUM=$(sha256sum < "$RUNNING_ENV")
+  [ -z "$D_NEW$D_OTHER$D_MISSING" ] || D_SUM=$(sha256sum < "$RUN_SNAP")
+}
+# 0 when keeping NAME is one line for one line. A quoted value that goes on over
+# several lines, in the running secrets or in the saved ones, is not copied by
+# its first line alone: that would join the new start with the old rest.
+keep_one_line() { # NAME
+  value_in "$RUN_SNAP" "$1"
+  ko_run=$VAL
+  case $VAL in \"*) ko_q='"' ;; \'*) ko_q="'" ;; *) ko_q= ;; esac
+  if [ -n "$ko_q" ] && quotes_odd "$ko_q"; then return 1; fi
+  if value_in "$EDIT_FILE" "$1" && several_lines "$1"; then return 1; fi
+  VAL=$ko_run
+}
+# the running lines that the saved ones do not have, below the marker line
+show_in_editor() { # FILE of the lines above the marker
+  { echo "$MARK"
+    echo "# Lines of the running secrets that differ. To keep one, move it ABOVE the"
+    echo "# marker line; everything below the marker is left out."
+    upper "$1" | grep -Fxv -f - "$RUN_SNAP" || true
+  } >> "$EDIT_FILE"
+  open_editor
 }
 # 1: go on to the menu without asking anything more; 0: done.
 handle_drift() {
@@ -2239,11 +2305,17 @@ handle_drift() {
     if [ "$D_SUM" != "$hd_sum" ]; then echo "The running secrets changed again meanwhile."; continue; fi
     case $ANSWER in
       k)
+        hd_multi=''
         for n in $D_NEW $D_OTHER; do
-          value_in "$RUNNING_ENV" "$n"
-          rewrite "$n" keep
+          if keep_one_line "$n"; then rewrite "$n" keep; else hd_multi="$hd_multi $n"; fi
         done
         VAL=''
+        if [ -n "$hd_multi" ]; then
+          echo "These have several lines, so they are not copied here:$hd_multi"
+          echo "Their lines are in the editor, below the marker line. Move them above it to keep them."
+          show_in_editor "$EDIT_FILE"
+          return 0
+        fi
         [ -z "$D_MISSING" ] || echo "Missing in the running secrets, kept in your saved ones:$D_MISSING"
         ask_line "Do you want to change something yourself now? [y/N] "
         case $ANSWER in y | Y | yes) return 0 ;; esac
@@ -2262,12 +2334,7 @@ handle_drift() {
         menu_end
         exit 0 ;;
       l)
-        { echo "$MARK"
-          echo "# Lines of the running secrets that differ. To keep one, move it ABOVE the"
-          echo "# marker line; everything below the marker is left out."
-          upper "$ORIG" | grep -Fxv -f - "$RUNNING_ENV" || true
-        } >> "$EDIT_FILE"
-        open_editor
+        show_in_editor "$ORIG"
         return 0 ;;
     esac
   done
@@ -2534,14 +2601,15 @@ read_token() {
 ask_token() {
   no_dump
   printf 'Paste the bot token (it is not shown), then press Enter: ' >&2
-  if [ -t 0 ]; then
-    trap 'stty echo' EXIT
+  rh_tty=
+  if [ -t 0 ] && rh_tty=$(stty -g 2>/dev/null); then
+    trap 'stty "$rh_tty"' EXIT
     trap 'exit 130' INT TERM
     stty -echo
   fi
   read -r tok || tok=
-  if [ -t 0 ]; then
-    stty echo
+  if [ -n "$rh_tty" ]; then
+    stty "$rh_tty"
     trap - EXIT INT TERM
     printf '\n' >&2
   fi
@@ -2737,6 +2805,10 @@ HOOK_EOF
 }
 
 cmd_install() {
+  # The script copies itself: from a pipe, "$0" would be the shell.
+  if [ ! -f "$0" ] || ! grep -q '^cmd_install() {' "$0" 2> /dev/null; then
+    die 3 "Could not read this script from '$0'. Save it to a file and run it from there, not from a pipe."
+  fi
   need_root
   name=${1:-$APP}
   case $name in

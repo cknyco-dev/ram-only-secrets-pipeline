@@ -123,14 +123,15 @@ read_token() {
 ask_token() {
   no_dump
   printf 'Paste the bot token (it is not shown), then press Enter: ' >&2
-  if [ -t 0 ]; then
-    trap 'stty echo' EXIT
+  rh_tty=
+  if [ -t 0 ] && rh_tty=$(stty -g 2>/dev/null); then
+    trap 'stty "$rh_tty"' EXIT
     trap 'exit 130' INT TERM
     stty -echo
   fi
   read -r tok || tok=
-  if [ -t 0 ]; then
-    stty echo
+  if [ -n "$rh_tty" ]; then
+    stty "$rh_tty"
     trap - EXIT INT TERM
     printf '\n' >&2
   fi
@@ -326,6 +327,10 @@ HOOK_EOF
 }
 
 cmd_install() {
+  # The script copies itself: from a pipe, "$0" would be the shell.
+  if [ ! -f "$0" ] || ! grep -q '^cmd_install() {' "$0" 2> /dev/null; then
+    die 3 "Could not read this script from '$0'. Save it to a file and run it from there, not from a pipe."
+  fi
   need_root
   name=${1:-$APP}
   case $name in
