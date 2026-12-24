@@ -1749,6 +1749,8 @@ expect "telegram chat-id without instance: stores nothing" [ ! -e "$N/env" ]
 t "telegram chat-id without instance: refuses what is no token" 3 "*you pasted*is not a bot token*" tg_ask 'x"y'
 expect "telegram chat-id: hides the typing and restores the exact terminal state" \
   sh -c "grep -qF 'rh_tty=\$(stty -g' '$NT' && grep -qF 'stty -echo' '$NT' && grep -qF 'trap '\\''stty \"\$rh_tty\"'\\'' EXIT' '$NT'"
+expect "telegram install: the sender is replaced by a new file, never written in place" \
+  sh -c "grep -qF 'mv -f \"\$BIN.new\" \"\$BIN\"' '$NT' && ! grep -qF 'cat \"\$BIN.new\" > \"\$BIN\"' '$NT' && grep -qF 'rm -f \"\$BIN.new\"' '$NT'"
 t "telegram install: from a pipe it refuses, with one plain sentence" 3 "*Could not read this script*not from a pipe*" sh -c 'sh -s install < "$1"' _ "$NT"
 expect "telegram install: and the shell was not copied anywhere" [ ! -e /usr/local/sbin/ram-only-secrets-telegram.sh ]
 expect "installer: the core-dump filter is set at the start, before any answer is read" \

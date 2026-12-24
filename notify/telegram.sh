@@ -368,8 +368,13 @@ cmd_install() {
   if [ "$(cd "$(dirname "$0")" && pwd)/$(basename "$0")" != "$BIN" ]; then
     install -m 0755 -o root -g root "$0" "$BIN"
   fi
-  sed "s/^APP=.*/APP=$APP/" "$BIN" > "$BIN.new" && cat "$BIN.new" > "$BIN"
-  rm -f "$BIN.new"
+  # A new file in place of the old one: a shell that runs the old file (this one,
+  # or the drift hook) keeps reading what it started with.
+  if ! { sed "s/^APP=.*/APP=$APP/" "$BIN" > "$BIN.new" && chmod 0755 "$BIN.new" &&
+         chown root:root "$BIN.new" && mv -f "$BIN.new" "$BIN"; }; then
+    rm -f "$BIN.new"
+    die 3 "could not write $BIN"
+  fi
   install -d -m 0755 "$HOOK_DIR"
   hook_text > "$HOOK"
   chown root:root "$HOOK"
